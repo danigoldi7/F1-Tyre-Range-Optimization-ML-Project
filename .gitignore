@@ -1,0 +1,17 @@
+# macOS / editors
+.DS_Store
+.vscode/
+.idea/
+
+# Python / Jupyter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv*/
+venv/
+.env
+
+# Office lock files, partial downloads, Node
+~$*
+*.tmp
+node_modules/
