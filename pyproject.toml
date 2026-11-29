@@ -1,0 +1,52 @@
+[project]
+name = "f1tyres"
+version = "0.1.0"
+description = "Pre-race tyre wear curves and lap ranges per compound, from OpenF1 and Pirelli data"
+readme = "README.md"
+authors = [
+    { name = "Daniel Goldberg" },
+    { name = "Lior Sarid" },
+]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # data
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "requests",
+    # models
+    "scikit-learn",
+    "lightgbm",
+    "optuna",
+    # tracking, interpretation
+    "mlflow",
+    "shap",
+    # plots
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+# Streamlit demo for the deployment bonus; install with `uv sync --extra demo`
+demo = ["streamlit"]
+
+[dependency-groups]
+dev = [
+    "jupyter",
+    "ipykernel",
+    "ruff",
+    "pytest",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/f1tyres"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
