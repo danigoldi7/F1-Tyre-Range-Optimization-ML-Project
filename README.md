@@ -15,7 +15,29 @@ The data is committed, so you don't have to download it again. Rerunning `F1_api
 
 ## Setup
 
-Python 3.12 with `pandas`, `pyarrow`, `requests`, `jupyter`.
+Dependencies are managed with [uv](https://docs.astral.sh/uv/) and locked in `uv.lock`, so every machine gets the same versions.
+
+1. Install uv: `curl -LsSf https://astral.sh/uv/install.sh | sh` (macOS/Linux) or `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"` (Windows).
+2. From the repository root, create the environment (uv downloads Python 3.12 if needed):
+
+   ```bash
+   uv sync                  # everything needed to run the pipeline and notebooks
+   uv sync --all-extras     # also the Streamlit demo
+   ```
+
+3. Open the notebooks with the project environment: `uv run jupyter lab`.
+
+**macOS only:** LightGBM needs OpenMP. If `import lightgbm` fails, run `brew install libomp`.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `pyproject.toml`, `uv.lock`, `.python-version` | Dependencies, locked versions, Python 3.12 |
+| `src/f1tyres/` | Pipeline code: `config`, `clean`, `features`, `split`, `train` |
+| `data/processed/` | Tables built by the pipeline (not committed; rebuilt on every run) |
+| `tests/` | Tests, run with `uv run pytest` |
+| `mlruns/` | MLflow runs (not committed); browse with `uv run mlflow ui` |
 
 ## Data licences
 
