@@ -29,6 +29,10 @@ MAX_ABS_LOSS = 5.0
 
 # Laps dropped after a neutralisation ends (cars restart, tyres re-heat).
 RESTART_LAPS = 1
+# A red flag has no end message: drop the stopped lap and the restart.
+RED_FLAG_LAPS = 3
+# A SC/VSC that is never logged as ending: drop this many laps from its start.
+UNCLOSED_NEUTRAL_LAPS = 5
 
 # --- Split (locked in the proposal, 26.11) -------------------------------------
 # Train: 2023-2024. Validation: 2025 rounds 1-12. Test: 2025 rounds 13-24.
@@ -40,6 +44,40 @@ STRESS_YEAR = 2026
 
 # --- Features -----------------------------------------------------------------
 TARGET = "loss_s"
-CATEGORICAL = ["compound", "circuit", "team"]
-NUMERIC = ["c_grade", "tyre_age", "tyre_age_at_start", "lap_frac"]
+
+# Street or semi-street layouts: smooth, low-grip public-road asphalt (EDA section 3.9).
+STREET_CIRCUITS = {
+    "Monte Carlo", "Baku", "Singapore", "Jeddah", "Las Vegas", "Miami", "Melbourne",
+    "Montreal", "Madring",
+}
+
+# Model features: all known before the race starts.
+#   compound          SOFT / MEDIUM / HARD label
+#   circuit           circuit name (one-hot; left out of the best baseline, it overfits)
+#   team              car / constructor
+#   circuit_type      street or permanent
+#   c_grade           Pirelli grade behind the label (C1 hardest ... C6 softest)
+#   tyre_age          laps on this set of tyres
+#   tyre_age_at_start laps the set already had when fitted (used tyres > 0)
+#   stint_number      1st, 2nd, 3rd ... stint of the race
+#   lap_frac          how far into the race (lap / race distance)
+#   race_laps         race distance in laps
+#   circuit_prev_wear       wear rate at this circuit in earlier races only (NaN at a first visit)
+#   circuit_prev_track_temp typical track temperature at this circuit in earlier races
+#   circuit_prev_lap_time   typical lap time at this circuit in earlier races (length / speed)
+#   team_prev_wear          how hard this team's car was on its tyres in its last races
+#   softest_grade           softest C-grade Pirelli brought to this race
+#   grade_spread            softest minus hardest C-grade brought (how wide the choice is)
+CATEGORICAL = ["compound", "circuit", "team", "circuit_type"]
+NUMERIC = [
+    "c_grade", "tyre_age", "tyre_age_at_start", "stint_number", "lap_frac", "race_laps",
+    "circuit_prev_wear", "circuit_prev_track_temp", "circuit_prev_lap_time", "team_prev_wear",
+    "softest_grade", "grade_spread",
+]
 FEATURES = CATEGORICAL + NUMERIC
+
+# circuit_prev_wear: per-age median loss needs this many laps at an age, and this many ages.
+HISTORY_MIN_LAPS = 8
+HISTORY_MIN_AGES = 5
+# team_prev_wear: how many of the team's most recent earlier races to pool.
+TEAM_HISTORY_RACES = 6

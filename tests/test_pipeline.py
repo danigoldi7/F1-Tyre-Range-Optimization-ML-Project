@@ -16,15 +16,35 @@ def test_grade_reads_the_compound_actually_used():
     assert np.isnan(_grade("SOFT", None, None, None))
 
 
+def _rc(rows):
+    return pd.DataFrame(
+        [{"session_key": 1, "lap_number": float(lap), "message": msg,
+          "date": f"2025-01-01T10:{i:02d}:00+00:00"} for i, (lap, msg) in enumerate(rows)])
+
+
 def test_neutralised_laps_fill_the_whole_period_plus_restart():
-    rc = pd.DataFrame({
-        "session_key": [1, 1, 1, 1],
-        "lap_number": [10.0, 13.0, 30.0, 31.0],
-        "message": ["SAFETY CAR DEPLOYED", "SAFETY CAR IN THIS LAP",
-                    "VSC DEPLOYED", "VSC ENDING"],
-    })
+    rc = _rc([(10, "SAFETY CAR DEPLOYED"), (13, "SAFETY CAR IN THIS LAP"),
+              (30, "VSC DEPLOYED"), (31, "VSC ENDING")])
     laps = set(neutralised_laps(rc).lap_number)
     assert laps == set(range(10, 13 + C.RESTART_LAPS + 1)) | set(range(30, 31 + C.RESTART_LAPS + 1))
+
+
+def test_red_flag_does_not_stay_open_until_a_later_vsc():
+    # Zandvoort 2026: red flag on lap 2, VSC on laps 55-57. Laps 3+RED..54 are racing laps.
+    rc = _rc([(2, "RED FLAG - RACE SUSPENDED"), (55, "VSC DEPLOYED"), (57, "VSC ENDING")])
+    laps = set(neutralised_laps(rc).lap_number)
+    assert laps == set(range(2, 2 + C.RED_FLAG_LAPS)) | set(range(55, 57 + C.RESTART_LAPS + 1))
+    assert 30 not in laps
+
+
+def test_vsc_end_does_not_close_a_safety_car():
+    rc = _rc([(10, "SAFETY CAR DEPLOYED"), (11, "VSC ENDING"), (14, "SAFETY CAR IN THIS LAP")])
+    assert set(range(10, 15)) <= set(neutralised_laps(rc).lap_number)
+
+
+def test_vsc_starting_and_ending_on_one_lap():
+    rc = _rc([(70, "VSC DEPLOYED"), (70, "VSC ENDING")])
+    assert set(neutralised_laps(rc).lap_number) == set(range(70, 70 + C.RESTART_LAPS + 1))
 
 
 def _races(n_per_year=24, years=(2023, 2024, 2025, 2026)):
@@ -62,6 +82,15 @@ def _toy(n=400, seed=C.SEED):
         "tyre_age": rng.integers(1, 40, n),
         "tyre_age_at_start": rng.integers(0, 5, n),
         "lap_frac": rng.uniform(0, 1, n),
+        "circuit_type": rng.choice(["street", "permanent"], n),
+        "stint_number": rng.integers(1, 4, n),
+        "race_laps": rng.integers(44, 78, n),
+        "circuit_prev_wear": rng.uniform(0, 0.1, n),
+        "circuit_prev_track_temp": rng.uniform(20, 50, n),
+        "circuit_prev_lap_time": rng.uniform(70, 110, n),
+        "team_prev_wear": rng.uniform(0, 0.1, n),
+        "softest_grade": rng.integers(3, 6, n).astype(float),
+        "grade_spread": 2.0,
     })
     rate = df.compound.map({"SOFT": 0.10, "MEDIUM": 0.06, "HARD": 0.03})
     df[C.TARGET] = rate * df.tyre_age + rng.normal(0, 0.1, n)
@@ -78,6 +107,34 @@ def test_wear_line_recovers_known_slopes():
 def test_every_ladder_model_fits_and_predicts():
     df = _toy()
     df.loc[::7, "c_grade"] = np.nan  # imputer must cope
+    df.loc[::5, ["circuit_prev_wear", "circuit_prev_track_temp", "circuit_prev_lap_time"]] = np.nan
     for name, model in model_ladder().items():
         pred = model.fit(df[C.FEATURES], df[C.TARGET]).predict(df[C.FEATURES])
         assert len(pred) == len(df) and np.isfinite(pred).all(), name
+
+
+def test_history_uses_only_earlier_races():
+    from f1tyres.clean import add_history_features
+    rows = []
+    dates = ["2023-03-01", "2024-03-01", "2025-03-01"]
+    for k, date in enumerate(dates):            # 3 visits to circuit A, wear 0.01/0.02/0.03
+        for driver in range(10):                # enough laps per tyre age for wear_rate
+            for age in range(1, 21):
+                rows.append({"race_id": f"r{k}", "circuit": "A", "race_date": pd.Timestamp(date),
+                             "team": "X", "tyre_age": age, "track_temperature": 30.0 + k,
+                             "lap_duration": 90.0, C.TARGET: (k + 1) * 0.01 * age})
+    df = pd.DataFrame(rows)
+    out = add_history_features(df).groupby("race_id").first()
+    assert np.isnan(out.loc["r0", "circuit_prev_wear"])              # first visit: no history
+    assert out.loc["r1", "circuit_prev_wear"] == pytest.approx(0.01)  # only race 0
+    assert out.loc["r2", "circuit_prev_wear"] == pytest.approx(0.015, abs=1e-3)  # races 0+1
+    assert out.loc["r1", "circuit_prev_track_temp"] == 30.0           # never its own race
+
+
+def test_fill_history_is_fitted_on_training_rows_only():
+    from f1tyres.features import HISTORY_COLS, FillHistory
+    train = pd.DataFrame({c: [1.0, 3.0, np.nan] for c in HISTORY_COLS})
+    other = pd.DataFrame({c: [np.nan, 100.0] for c in HISTORY_COLS})
+    out = FillHistory().fit(train).transform(other)
+    assert out.loc[0, "circuit_prev_wear"] == 2.0     # training median, not 100
+    assert list(out.first_visit) == [1.0, 0.0]

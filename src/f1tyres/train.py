@@ -18,7 +18,7 @@ from sklearn.pipeline import Pipeline
 
 from f1tyres import config as C
 from f1tyres.features import preprocessor
-from f1tyres.split import split_frames
+from f1tyres.split import race_ordered_folds, split_frames
 
 
 class CompoundWearLine(BaseEstimator, RegressorMixin):
@@ -50,19 +50,45 @@ def model_ladder() -> dict[str, Pipeline | BaseEstimator]:
     return {
         "mean": DummyRegressor(strategy="mean"),
         "compound_wear_line": CompoundWearLine(),
-        # All pre-race features, circuit identity included (one-hot).
-        "ridge_all": _ridge(C.CATEGORICAL),
+        # All 16 pre-race features, circuit identity included (one-hot).
+        "ridge_all": ridge(),
         # Same, without circuit identity: with 1-2 past races per circuit, a circuit's
         # one-hot learns that race's noise (see EDA_Pipeline.ipynb, section 5).
-        "ridge_no_circuit": _ridge([c for c in C.CATEGORICAL if c != "circuit"]),
+        "ridge_no_circuit": ridge(drop=("circuit",)),
     }
 
 
-def _ridge(categorical: list[str]) -> Pipeline:
+def ridge(drop: tuple[str, ...] = ()) -> Pipeline:
+    """Ridge regression on the pre-race features minus ``drop``; alpha picked by RidgeCV."""
     return Pipeline([
-        ("prep", preprocessor(scale=True, wear_terms=True, categorical=categorical)),
+        ("prep", preprocessor(scale=True, wear_terms=True, drop=drop)),
         ("model", RidgeCV(alphas=np.logspace(-2, 3, 11))),
     ])
+
+
+def cv_mae(model, train: pd.DataFrame, n_folds: int = 4) -> float:
+    """Mean MAE over the race-ordered folds inside train (never touches val or test)."""
+    scores = []
+    for tr, va in race_ordered_folds(train, n_folds=n_folds):
+        fold_train, fold_val = train.iloc[tr], train.iloc[va]
+        model.fit(fold_train[C.FEATURES], fold_train[C.TARGET])
+        scores.append(mean_absolute_error(fold_val[C.TARGET], model.predict(fold_val[C.FEATURES])))
+    return float(np.mean(scores))
+
+
+def feature_ablation(train: pd.DataFrame, base_drop: tuple[str, ...] = ("circuit",)) -> pd.DataFrame:
+    """Drop one feature at a time from ridge and measure the change in train-CV MAE.
+
+    Positive ``change`` = MAE got worse without the feature (the feature helps).
+    Uses only the train races, so choosing features this way doesn't peek at validation.
+    """
+    base = cv_mae(ridge(drop=base_drop), train)
+    candidates = [f for f in C.FEATURES if f not in base_drop and f != "tyre_age"]
+    rows = [{"feature": f, "cv_mae_without": cv_mae(ridge(drop=base_drop + (f,)), train)}
+            for f in candidates]
+    out = pd.DataFrame(rows).assign(change=lambda d: d.cv_mae_without - base)
+    out.attrs["base_cv_mae"] = base
+    return out.sort_values("change", ascending=False).reset_index(drop=True)
 
 
 def evaluate(name, model, train: pd.DataFrame, val: pd.DataFrame) -> dict:

@@ -12,12 +12,37 @@ sklearn Pipeline returned by ``preprocessor``, so it is fitted on training folds
 from __future__ import annotations
 
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 
 from f1tyres import config as C
+
+HISTORY_COLS = ["circuit_prev_wear", "circuit_prev_track_temp", "circuit_prev_lap_time",
+                "team_prev_wear"]
+
+
+class FillHistory(BaseEstimator, TransformerMixin):
+    """Fill missing history features with their TRAINING median, and flag the row.
+
+    History is missing at a circuit's first visit (all of 2023, for example). It must be
+    filled *before* the wear terms multiply it by tyre age; otherwise age x NaN is filled
+    with one constant and the age effect is lost. Medians are learned in ``fit`` only.
+    """
+
+    def fit(self, X: pd.DataFrame, y=None):
+        # If a training fold has no history at all (e.g. 2023 only), fill with 0; the
+        # first_visit flag then carries the information.
+        self.medians_ = X[HISTORY_COLS].median().fillna(0.0)
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        X = X.copy()
+        X["first_visit"] = X["circuit_prev_wear"].isna().astype(float)
+        X[HISTORY_COLS] = X[HISTORY_COLS].fillna(self.medians_)
+        return X
 
 
 def add_wear_terms(X: pd.DataFrame) -> pd.DataFrame:
@@ -31,22 +56,35 @@ def add_wear_terms(X: pd.DataFrame) -> pd.DataFrame:
     X["age_x_grade"] = age * X["c_grade"]
     for comp in C.SLICKS:
         X[f"age_x_{comp.lower()}"] = age * (X["compound"] == comp)
+    # Rate features only matter multiplied by tyre age (a rate x laps = seconds lost).
+    for rate in ["circuit_prev_wear", "team_prev_wear"]:
+        X[f"age_x_{rate}"] = age * X[rate]
+    X["age_x_street"] = age * (X["circuit_type"] == "street")
     return X
 
 
-WEAR_TERMS = ["age_sq", "age_x_grade"] + [f"age_x_{c.lower()}" for c in C.SLICKS]
+WEAR_TERMS = (["age_sq", "age_x_grade"] + [f"age_x_{c.lower()}" for c in C.SLICKS]
+              + ["age_x_circuit_prev_wear", "age_x_team_prev_wear", "age_x_street"])
+
+# Which feature each wear term is built from, so dropping a feature drops its terms too.
+WEAR_TERM_SOURCE = {
+    "age_x_grade": "c_grade",
+    **{f"age_x_{c.lower()}": "compound" for c in C.SLICKS},
+    "age_x_circuit_prev_wear": "circuit_prev_wear",
+    "age_x_team_prev_wear": "team_prev_wear",
+    "age_x_street": "circuit_type",
+}
 
 
-def preprocessor(
-    scale: bool = True, wear_terms: bool = True, categorical: list[str] | None = None
-) -> Pipeline:
+def preprocessor(scale: bool = True, wear_terms: bool = True, drop: tuple[str, ...] = ()) -> Pipeline:
     """Impute + one-hot + (optionally) scale. Unknown circuits/teams map to all zeros.
 
-    ``categorical`` defaults to ``config.CATEGORICAL``; pass a shorter list to leave
-    an identity column (e.g. circuit) out of the model.
+    ``drop`` leaves features out of the model (e.g. ``("circuit",)``), together with the
+    wear terms built from them. Used for the ridge variants and the feature ablation.
     """
-    categorical = C.CATEGORICAL if categorical is None else categorical
-    numeric = C.NUMERIC + (WEAR_TERMS if wear_terms else [])
+    categorical = [c for c in C.CATEGORICAL if c not in drop]
+    terms = [t for t in WEAR_TERMS if WEAR_TERM_SOURCE.get(t) not in drop] if wear_terms else []
+    numeric = [c for c in C.NUMERIC if c not in drop] + ["first_visit"] + terms
     num_steps = [SimpleImputer(strategy="median")] + ([StandardScaler()] if scale else [])
     cols = ColumnTransformer(
         [
@@ -55,5 +93,7 @@ def preprocessor(
         ],
         verbose_feature_names_out=False,
     )
-    steps = [("wear_terms", FunctionTransformer(add_wear_terms))] if wear_terms else []
+    steps = [("fill_history", FillHistory())]
+    if wear_terms:
+        steps.append(("wear_terms", FunctionTransformer(add_wear_terms)))
     return Pipeline(steps + [("columns", cols)])

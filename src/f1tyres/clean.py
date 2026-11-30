@@ -33,7 +33,7 @@ TEAM_LINEAGE = {
 
 def load_raw(raw_dir=C.RAW_DIR) -> dict[str, pd.DataFrame]:
     """Read the parquet tables written by F1_api.ipynb, plus the Pirelli grades."""
-    names = ["laps", "stints", "sessions", "race_control", "weather", "drivers"]
+    names = ["laps", "stints", "sessions", "race_control", "weather", "drivers", "session_result"]
     raw = {n: pd.read_parquet(raw_dir / f"openf1_{n}.parquet") for n in names}
     with open(raw_dir / "pirelli_nominations.json", encoding="utf-8") as f:
         raw["pirelli"] = pd.DataFrame(json.load(f)["nominations"])
@@ -60,34 +60,52 @@ def races_table(sessions: pd.DataFrame, pirelli: pd.DataFrame) -> pd.DataFrame:
 def neutralised_laps(race_control: pd.DataFrame) -> pd.DataFrame:
     """(session_key, lap_number) pairs under SC, VSC or red flag, plus restart laps.
 
-    Race control logs the lap a neutralisation starts and the lap it ends, so every
-    lap in between is filled in. Lap numbers are the leader's, close enough for
-    dropping laps.
+    Safety car and VSC are tracked separately: each runs from its "deployed" message
+    to its own end message ("SAFETY CAR IN THIS LAP" / "VSC ENDING"), and every lap in
+    between is filled in. A red flag has no end message in the log, so it gets a fixed
+    short window (the stopped lap plus the restart). Lap numbers are the leader's,
+    close enough for dropping laps.
     """
     rc = race_control.dropna(subset=["lap_number"]).copy()
     rc["lap_number"] = rc.lap_number.astype(int)
     msg = rc.message.str.upper()
-    start = msg.str.contains(r"(?:SAFETY CAR|VSC) DEPLOYED|RED FLAG", regex=True)
-    end = msg.str.contains(r"IN THIS LAP|ENDING|THROUGH THE PIT LANE", regex=True)
-    events = rc.loc[start | end, ["session_key", "lap_number"]].assign(is_start=start[start | end])
+    is_vsc = msg.str.contains(r"VSC|VIRTUAL SAFETY CAR", regex=True)
+    kinds = {
+        "vsc": (is_vsc & msg.str.contains("DEPLOYED"), is_vsc & msg.str.contains("ENDING")),
+        "sc": (~is_vsc & msg.str.contains("SAFETY CAR DEPLOYED"),
+               ~is_vsc & msg.str.contains("SAFETY CAR IN THIS LAP")),
+    }
 
     rows = []
-    for sk, g in events.sort_values(["session_key", "lap_number"]).groupby("session_key"):
-        open_lap = None
-        for lap, is_start in zip(g.lap_number, g.is_start):
-            if is_start and open_lap is None:
-                open_lap = lap
-            elif not is_start and open_lap is not None:
-                rows += [(sk, n) for n in range(open_lap, lap + C.RESTART_LAPS + 1)]
-                open_lap = None
-        if open_lap is not None:  # started but never logged as ending: drop a few laps
-            rows += [(sk, n) for n in range(open_lap, open_lap + 3)]
+    for start, end in kinds.values():
+        events = rc.loc[start | end, ["session_key", "lap_number", "date"]].assign(
+            is_start=start[start | end])
+        # Chronological order (timestamp), so a period that starts and ends on the same
+        # lap, or ends and restarts on one lap, is paired correctly.
+        events = events.sort_values(["session_key", "date"])
+        for sk, g in events.groupby("session_key"):
+            open_lap = None
+            for lap, is_start in zip(g.lap_number, g.is_start):
+                if is_start and open_lap is None:
+                    open_lap = lap
+                elif not is_start and open_lap is not None:
+                    rows += [(sk, n) for n in range(open_lap, lap + C.RESTART_LAPS + 1)]
+                    open_lap = None
+            if open_lap is not None:  # deployed but never logged as ending: drop a few laps
+                rows += [(sk, n) for n in range(open_lap, open_lap + C.UNCLOSED_NEUTRAL_LAPS)]
+
+    red = rc[msg.str.contains("RED FLAG")]
+    for sk, lap in zip(red.session_key, red.lap_number):
+        rows += [(sk, n) for n in range(lap, lap + C.RED_FLAG_LAPS)]
     return pd.DataFrame(rows, columns=["session_key", "lap_number"]).drop_duplicates()
 
 
 def attach_weather(laps: pd.DataFrame, weather: pd.DataFrame) -> pd.DataFrame:
     """Nearest weather reading (within 3 min) to the start of each lap."""
     w = weather.assign(date=pd.to_datetime(weather.date, utc=True, format="ISO8601"))
+    # A reading of 0 °C or below is a sensor glitch (12 of ~15k readings), not weather.
+    for col in ["track_temperature", "air_temperature"]:
+        w[col] = w[col].where(w[col] > 0)
     w = w.sort_values("date")[["session_key", "date", "rainfall", "track_temperature",
                                 "air_temperature"]]
     laps = laps.assign(date=pd.to_datetime(laps.date_start, utc=True, format="ISO8601"))
@@ -113,11 +131,17 @@ def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.
         log.append((name, len(df)))
         return df
 
-    races = races_table(raw["sessions"], raw["pirelli"])
-    laps = step("all race laps", raw["laps"])
+    # Grand Prix races only: never qualifying, practice or sprint sessions. Tyres are used
+    # differently there (one-lap runs, different fuel loads), so they'd corrupt the wear signal.
+    sessions = raw["sessions"]
+    is_race = (sessions.session_type == "Race") & (sessions.session_name == "Race")
+    race_keys = set(sessions.loc[is_race, "session_key"])
+    races = races_table(sessions[is_race], raw["pirelli"])
+    laps = step("all race laps", raw["laps"][raw["laps"].session_key.isin(race_keys)])
 
-    # Which stint (compound, tyre age) each lap belongs to.
-    st = raw["stints"]
+    # Which stint (compound, tyre age) each lap belongs to. A few stints end before they
+    # start (43 source records, length 0 or -1); they hold no laps, so drop them.
+    st = raw["stints"][raw["stints"].lap_end >= raw["stints"].lap_start]
     m = laps.merge(st, on=["meeting_key", "session_key", "driver_number"])
     m = m[(m.lap_number >= m.lap_start) & (m.lap_number <= m.lap_end)]
     m = step("matched to a stint", m.drop_duplicates(["session_key", "driver_number", "lap_number"]))
@@ -166,21 +190,84 @@ def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.
         ["session_key", "driver_number"])
     m = m.merge(teams, on=["session_key", "driver_number"], how="left")
     m["team"] = m.team_name.replace(TEAM_LINEAGE)
-    race_laps = m.groupby("session_key").lap_number.transform("max")
-    m["lap_frac"] = m.lap_number / race_laps
+    # Race distance = laps completed by the winner (official result). The lap data has a
+    # placeholder lap after the flag in some races, so its max lap would be one too many.
+    res = raw["session_result"]
+    distance = res[res.position == 1].groupby("session_key").number_of_laps.max().rename("race_laps")
+    m = m.merge(distance, on="session_key", how="left")
+    m["lap_frac"] = m.lap_number / m.race_laps
+    m["circuit_type"] = np.where(m.circuit.isin(C.STREET_CIRCUITS), "street", "permanent")
+    # Pirelli's choice for the weekend, announced weeks before the race.
+    grades = m[["hard", "soft"]].apply(lambda col: col.str.lstrip("C").astype(float))
+    m["softest_grade"] = grades.soft
+    m["grade_spread"] = grades.soft - grades.hard
     m["race_id"] = m.year.astype(str) + "-" + m["round"].astype(str).str.zfill(2) + " " + m.circuit
 
     cols = [
         "race_id", "session_key", "year", "round", "race_date", "circuit", "driver_number",
-        "team", "stint_number", "lap_number", "lap_frac", "compound", "c_grade", "tyre_age",
+        "team", "circuit_type", "stint_number", "lap_number", "lap_frac", "race_laps", "compound",
+        "c_grade", "softest_grade", "grade_spread", "tyre_age",
         "tyre_age_at_start", "lap_duration", "lap_fc", "track_temperature", "air_temperature",
         C.TARGET,
     ]
     out = m[cols].sort_values(["race_date", "driver_number", "lap_number"]).reset_index(drop=True)
+    out = add_history_features(out)
     out.attrs["clean_log"] = log
     if verbose:
         for name, n in log:
             print(f"{name:<36s} {n:>8,d}")
+    return out
+
+
+def wear_rate(laps: pd.DataFrame) -> float:
+    """Seconds lost per lap of tyre age: a line through the per-age median loss.
+
+    Medians, because single laps are noisy; ages with few laps are skipped.
+    """
+    m = laps.groupby("tyre_age")[C.TARGET].agg(["median", "size"])
+    m = m[m["size"] >= C.HISTORY_MIN_LAPS]
+    if len(m) < C.HISTORY_MIN_AGES:
+        return np.nan
+    return float(np.polyfit(m.index, m["median"], 1)[0])
+
+
+def add_history_features(df: pd.DataFrame) -> pd.DataFrame:
+    """History features, each computed from EARLIER races only (known before the race).
+
+    circuit_prev_wear        wear rate at this circuit, all earlier visits pooled
+    circuit_prev_track_temp  median track temperature at this circuit, earlier visits
+    circuit_prev_lap_time    median lap time at this circuit, earlier visits
+    team_prev_wear           wear rate of this team's laps in its last few races
+
+    A first visit (or a team's first races) gets NaN, filled by the Pipeline's imputer.
+    """
+    races = df[["race_id", "circuit", "race_date"]].drop_duplicates().sort_values("race_date")
+    by_race = dict(tuple(df.groupby("race_id")))
+
+    circ = {}
+    for _, g in races.groupby("circuit"):
+        for i, race in enumerate(g.race_id):
+            past = pd.concat([by_race[r] for r in g.race_id.iloc[:i]]) if i else None
+            circ[race] = (
+                (wear_rate(past), past.track_temperature.median(), past.lap_duration.median())
+                if past is not None else (np.nan, np.nan, np.nan)
+            )
+    out = df.assign(
+        circuit_prev_wear=df.race_id.map(lambda r: circ[r][0]),
+        circuit_prev_track_temp=df.race_id.map(lambda r: circ[r][1]),
+        circuit_prev_lap_time=df.race_id.map(lambda r: circ[r][2]),
+    )
+
+    order = races.race_id.tolist()
+    team = {}
+    for t, g in df.groupby("team"):
+        team_races = [r for r in order if r in set(g.race_id)]
+        by_team_race = dict(tuple(g.groupby("race_id")))
+        for i, race in enumerate(team_races):
+            recent = team_races[max(0, i - C.TEAM_HISTORY_RACES):i]
+            team[(t, race)] = (wear_rate(pd.concat([by_team_race[r] for r in recent]))
+                               if recent else np.nan)
+    out["team_prev_wear"] = [team[k] for k in zip(out.team, out.race_id)]
     return out
 
 
