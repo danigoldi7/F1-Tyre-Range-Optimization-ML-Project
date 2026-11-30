@@ -21,3 +21,4 @@ mlruns/
 mlartifacts/
 data/processed/*
 !data/processed/.gitkeep
+mlflow.db
