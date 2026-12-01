@@ -45,17 +45,42 @@ class CompoundWearLine(BaseEstimator, RegressorMixin):
         return out
 
 
+# Columns kept in the data but left out of every model. ``season``: the model trains on
+# 2023-24 and predicts 2025, a season it has never seen, so a number for the year can only
+# extrapolate. In ridge it shifted every 2025 prediction by +1.3 s/lap (MAE 0.85 -> 1.89).
+NOT_IN_MODELS = ("season",)
+
+# The rungs in the order of the course's ladder: prior, rule, linear, GBDT with defaults.
+LADDER_ORDER = ["mean", "compound_wear_line", "ridge_no_circuit", "ridge_all", "lightgbm_default"]
+
+
 def model_ladder() -> dict[str, Pipeline | BaseEstimator]:
-    """Naive -> rule of thumb -> regularised linear. Every later model must beat these."""
+    """Prior -> rule of thumb -> regularised linear -> GBDT with defaults.
+
+    Every later model must beat these. ``ridge_all`` is a diagnostic rung (the
+    circuit one-hot), kept to show why circuit identity is left out.
+    """
     return {
         "mean": DummyRegressor(strategy="mean"),
         "compound_wear_line": CompoundWearLine(),
         # All 16 pre-race features, circuit identity included (one-hot).
-        "ridge_all": ridge(),
+        "ridge_all": ridge(drop=NOT_IN_MODELS),
         # Same, without circuit identity: with 1-2 past races per circuit, a circuit's
         # one-hot learns that race's noise (see EDA_Pipeline.ipynb, section 5).
-        "ridge_no_circuit": ridge(drop=("circuit",)),
+        "ridge_no_circuit": ridge(drop=("circuit", *NOT_IN_MODELS)),
+        # GBDT with library defaults (no tuning yet), same features as ridge_no_circuit.
+        "lightgbm_default": lightgbm_default(drop=("circuit", *NOT_IN_MODELS)),
     }
+
+
+def lightgbm_default(drop: tuple[str, ...] = ()) -> Pipeline:
+    """LightGBM with default hyper-parameters; one-hot inputs, no scaling needed."""
+    from lightgbm import LGBMRegressor
+
+    return Pipeline([
+        ("prep", preprocessor(scale=False, wear_terms=False, drop=drop)),
+        ("model", LGBMRegressor(random_state=C.SEED, verbose=-1)),
+    ])
 
 
 def ridge(drop: tuple[str, ...] = ()) -> Pipeline:
@@ -76,7 +101,8 @@ def cv_mae(model, train: pd.DataFrame, n_folds: int = 4) -> float:
     return float(np.mean(scores))
 
 
-def feature_ablation(train: pd.DataFrame, base_drop: tuple[str, ...] = ("circuit",)) -> pd.DataFrame:
+def feature_ablation(train: pd.DataFrame,
+                     base_drop: tuple[str, ...] = ("circuit", *NOT_IN_MODELS)) -> pd.DataFrame:
     """Drop one feature at a time from ridge and measure the change in train-CV MAE.
 
     Positive ``change`` = MAE got worse without the feature (the feature helps).
@@ -111,23 +137,46 @@ def run_baselines(df: pd.DataFrame, log_mlflow: bool = True) -> tuple[pd.DataFra
     rows = [evaluate(name, m, train, val) for name, m in models.items()]
     results = pd.DataFrame(rows).sort_values("val_mae").reset_index(drop=True)
     if log_mlflow:
-        _log(results, n_train=len(train), n_val=len(val))
+        results.attrs["mlflow_batch"] = _log(results, n_train=len(train), n_val=len(val))
     return results, models
 
 
-def _log(results: pd.DataFrame, **params) -> None:
+MLFLOW_URI = f"sqlite:///{C.ROOT / 'mlflow.db'}"
+MLFLOW_EXPERIMENT = "checkpoint-baselines"
+
+
+def _log(results: pd.DataFrame, **params) -> str:
+    """Log one MLflow run per rung. All runs of one call share a ``batch`` tag."""
     import os
+    import uuid
 
     os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
     import mlflow
 
-    mlflow.set_tracking_uri(f"sqlite:///{C.ROOT / 'mlflow.db'}")
-    mlflow.set_experiment("checkpoint-baselines")
+    mlflow.set_tracking_uri(MLFLOW_URI)
+    mlflow.set_experiment(MLFLOW_EXPERIMENT)
+    batch = uuid.uuid4().hex[:8]
     for row in results.itertuples(index=False):
         with mlflow.start_run(run_name=row.model):
-            mlflow.log_params({"model": row.model, "seed": C.SEED, **params})
+            mlflow.set_tag("batch", batch)
+            mlflow.log_params({"model": row.model, "seed": C.SEED,
+                               "n_features": len(C.FEATURES), **params})
             mlflow.log_metrics({"val_mae": row.val_mae, "val_r2": row.val_r2,
                                 "train_mae": row.train_mae})
+    return batch
+
+
+def logged_runs(batch: str) -> pd.DataFrame:
+    """Read back the MLflow runs of one ladder batch (what `mlflow ui` shows)."""
+    import mlflow
+
+    mlflow.set_tracking_uri(MLFLOW_URI)
+    runs = mlflow.search_runs(experiment_names=[MLFLOW_EXPERIMENT],
+                              filter_string=f"tags.batch = '{batch}'")
+    cols = {"tags.mlflow.runName": "run", "metrics.val_mae": "val_mae",
+            "metrics.train_mae": "train_mae", "params.n_train": "train_laps",
+            "params.n_val": "val_laps", "run_id": "run_id"}
+    return runs[list(cols)].rename(columns=cols).sort_values("val_mae").reset_index(drop=True)
 
 
 def main() -> None:

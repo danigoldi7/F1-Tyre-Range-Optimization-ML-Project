@@ -21,7 +21,8 @@ from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardSc
 from f1tyres import config as C
 
 HISTORY_COLS = ["circuit_prev_wear", "circuit_prev_track_temp", "circuit_prev_lap_time",
-                "team_prev_wear"]
+                "team_prev_wear", "team_compound_prev_wear", "practice_driver_wear",
+                "practice_team_wear", "driver_prev_wear", "circuit_compound_prev_wear"]
 
 
 class FillHistory(BaseEstimator, TransformerMixin):
@@ -41,6 +42,7 @@ class FillHistory(BaseEstimator, TransformerMixin):
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
         X = X.copy()
         X["first_visit"] = X["circuit_prev_wear"].isna().astype(float)
+        X["no_practice_run"] = X["practice_driver_wear"].isna().astype(float)
         X[HISTORY_COLS] = X[HISTORY_COLS].fillna(self.medians_)
         return X
 
@@ -57,22 +59,30 @@ def add_wear_terms(X: pd.DataFrame) -> pd.DataFrame:
     for comp in C.SLICKS:
         X[f"age_x_{comp.lower()}"] = age * (X["compound"] == comp)
     # Rate features only matter multiplied by tyre age (a rate x laps = seconds lost).
-    for rate in ["circuit_prev_wear", "team_prev_wear"]:
+    for rate in RATE_COLS:
         X[f"age_x_{rate}"] = age * X[rate]
     X["age_x_street"] = age * (X["circuit_type"] == "street")
+    # Heat changes how FAST tyres wear: forecast temperature x tyre age.
+    X["age_x_forecast_temp"] = age * X["forecast_air_temp"]
     return X
 
 
+# Wear-rate features (s lost per lap of age): they matter multiplied by tyre age.
+RATE_COLS = ["circuit_prev_wear", "team_prev_wear", "team_compound_prev_wear",
+             "practice_driver_wear", "practice_team_wear", "driver_prev_wear",
+             "circuit_compound_prev_wear"]
+
+
 WEAR_TERMS = (["age_sq", "age_x_grade"] + [f"age_x_{c.lower()}" for c in C.SLICKS]
-              + ["age_x_circuit_prev_wear", "age_x_team_prev_wear", "age_x_street"])
+              + [f"age_x_{r}" for r in RATE_COLS] + ["age_x_street", "age_x_forecast_temp"])
 
 # Which feature each wear term is built from, so dropping a feature drops its terms too.
 WEAR_TERM_SOURCE = {
     "age_x_grade": "c_grade",
     **{f"age_x_{c.lower()}": "compound" for c in C.SLICKS},
-    "age_x_circuit_prev_wear": "circuit_prev_wear",
-    "age_x_team_prev_wear": "team_prev_wear",
+    **{f"age_x_{r}": r for r in RATE_COLS},
     "age_x_street": "circuit_type",
+    "age_x_forecast_temp": "forecast_air_temp",
 }
 
 
@@ -84,7 +94,7 @@ def preprocessor(scale: bool = True, wear_terms: bool = True, drop: tuple[str, .
     """
     categorical = [c for c in C.CATEGORICAL if c not in drop]
     terms = [t for t in WEAR_TERMS if WEAR_TERM_SOURCE.get(t) not in drop] if wear_terms else []
-    numeric = [c for c in C.NUMERIC if c not in drop] + ["first_visit"] + terms
+    numeric = [c for c in C.NUMERIC if c not in drop] + ["first_visit", "no_practice_run"] + terms
     num_steps = [SimpleImputer(strategy="median")] + ([StandardScaler()] if scale else [])
     cols = ColumnTransformer(
         [

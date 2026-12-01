@@ -37,6 +37,11 @@ def load_raw(raw_dir=C.RAW_DIR) -> dict[str, pd.DataFrame]:
     raw = {n: pd.read_parquet(raw_dir / f"openf1_{n}.parquet") for n in names}
     with open(raw_dir / "pirelli_nominations.json", encoding="utf-8") as f:
         raw["pirelli"] = pd.DataFrame(json.load(f)["nominations"])
+    # Day-before weather forecast per race (Open-Meteo), built by f1tyres.forecast.
+    raw["forecast"] = pd.read_parquet(raw_dir / "openmeteo_forecast.parquet")
+    # Practice long-run wear per race/driver/compound, built by f1tyres.practice.
+    raw["practice"] = pd.read_parquet(raw_dir / "practice_wear.parquet")
+    raw["practice_sessions"] = pd.read_parquet(raw_dir / "openf1_practice_sessions.parquet")
     return raw
 
 
@@ -186,10 +191,22 @@ def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.
         _grade(row.compound, row.hard, row.medium, row.soft)
         for row in m[["compound", "hard", "medium", "soft"]].itertuples(index=False)
     ]
-    teams = raw["drivers"][["session_key", "driver_number", "team_name"]].drop_duplicates(
-        ["session_key", "driver_number"])
+    teams = raw["drivers"][["session_key", "driver_number", "team_name", "name_acronym"]] \
+        .drop_duplicates(["session_key", "driver_number"])
     m = m.merge(teams, on=["session_key", "driver_number"], how="left")
     m["team"] = m.team_name.replace(TEAM_LINEAGE)
+    m["driver"] = m.name_acronym
+    m["season"] = m.year
+    # Practice wear this weekend (before the race): driver's own long runs, and the team's.
+    pr = raw["practice"]
+    m = m.merge(pr.dropna(subset=["driver_number"])
+                .drop_duplicates(["session_key", "driver_number", "compound"])
+                [["session_key", "driver_number", "compound", "practice_driver_wear"]],
+                on=["session_key", "driver_number", "compound"], how="left")
+    m = m.merge(pr.dropna(subset=["practice_team_wear"])
+                .drop_duplicates(["session_key", "team_name", "compound"])
+                [["session_key", "team_name", "compound", "practice_team_wear"]],
+                on=["session_key", "team_name", "compound"], how="left")
     # Race distance = laps completed by the winner (official result). The lap data has a
     # placeholder lap after the flag in some races, so its max lap would be one too many.
     res = raw["session_result"]
@@ -197,6 +214,7 @@ def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.
     m = m.merge(distance, on="session_key", how="left")
     m["lap_frac"] = m.lap_number / m.race_laps
     m["circuit_type"] = np.where(m.circuit.isin(C.STREET_CIRCUITS), "street", "permanent")
+    m = m.merge(raw["forecast"][["session_key", "forecast_air_temp"]], on="session_key", how="left")
     # Pirelli's choice for the weekend, announced weeks before the race.
     grades = m[["hard", "soft"]].apply(lambda col: col.str.lstrip("C").astype(float))
     m["softest_grade"] = grades.soft
@@ -205,8 +223,9 @@ def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.
 
     cols = [
         "race_id", "session_key", "year", "round", "race_date", "circuit", "driver_number",
-        "team", "circuit_type", "stint_number", "lap_number", "lap_frac", "race_laps", "compound",
-        "c_grade", "softest_grade", "grade_spread", "tyre_age",
+        "team", "driver", "season", "circuit_type", "practice_driver_wear", "practice_team_wear",
+        "stint_number", "lap_number", "lap_frac", "race_laps", "compound",
+        "c_grade", "softest_grade", "grade_spread", "forecast_air_temp", "tyre_age",
         "tyre_age_at_start", "lap_duration", "lap_fc", "track_temperature", "air_temperature",
         C.TARGET,
     ]
@@ -268,7 +287,29 @@ def add_history_features(df: pd.DataFrame) -> pd.DataFrame:
             team[(t, race)] = (wear_rate(pd.concat([by_team_race[r] for r in recent]))
                                if recent else np.nan)
     out["team_prev_wear"] = [team[k] for k in zip(out.team, out.race_id)]
+
+    # Per team AND compound (a car can be kind to hards but hard on softs), and per driver.
+    out["team_compound_prev_wear"] = _recent_wear(df, ["team", "compound"], order, out)
+    out["driver_prev_wear"] = _recent_wear(df, ["driver"], order, out)
+    # Per circuit AND compound, all earlier visits: compounds react differently to a track.
+    out["circuit_compound_prev_wear"] = _recent_wear(df, ["circuit", "compound"], order, out,
+                                                     last_n=None)
     return out
+
+
+def _recent_wear(df: pd.DataFrame, keys: list[str], order: list[str], out: pd.DataFrame,
+                 last_n: int | None = C.TEAM_HISTORY_RACES) -> list[float]:
+    """Wear rate of each group in its last ``last_n`` EARLIER races (all if None)."""
+    hist = {}
+    for k, g in df.groupby(keys):
+        k = k if isinstance(k, tuple) else (k,)
+        group_races = [r for r in order if r in set(g.race_id)]
+        by_race = dict(tuple(g.groupby("race_id")))
+        for i, race in enumerate(group_races):
+            recent = group_races[:i] if last_n is None else group_races[max(0, i - last_n):i]
+            hist[(*k, race)] = (wear_rate(pd.concat([by_race[r] for r in recent]))
+                                if recent else np.nan)
+    return [hist.get(k, np.nan) for k in zip(*(out[c] for c in keys), out.race_id)]
 
 
 def _grade(compound: str, hard, medium, soft) -> float:

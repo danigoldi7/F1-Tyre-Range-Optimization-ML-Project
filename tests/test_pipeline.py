@@ -91,6 +91,14 @@ def _toy(n=400, seed=C.SEED):
         "team_prev_wear": rng.uniform(0, 0.1, n),
         "softest_grade": rng.integers(3, 6, n).astype(float),
         "grade_spread": 2.0,
+        "forecast_air_temp": rng.uniform(10, 35, n),
+        "driver": rng.choice(["VER", "HAM", "LEC"], n),
+        "season": rng.choice([2023, 2024], n),
+        "team_compound_prev_wear": rng.uniform(0, 0.1, n),
+        "practice_driver_wear": rng.uniform(0, 0.1, n),
+        "practice_team_wear": rng.uniform(0, 0.1, n),
+        "driver_prev_wear": rng.uniform(0, 0.1, n),
+        "circuit_compound_prev_wear": rng.uniform(0, 0.1, n),
     })
     rate = df.compound.map({"SOFT": 0.10, "MEDIUM": 0.06, "HARD": 0.03})
     df[C.TARGET] = rate * df.tyre_age + rng.normal(0, 0.1, n)
@@ -108,6 +116,7 @@ def test_every_ladder_model_fits_and_predicts():
     df = _toy()
     df.loc[::7, "c_grade"] = np.nan  # imputer must cope
     df.loc[::5, ["circuit_prev_wear", "circuit_prev_track_temp", "circuit_prev_lap_time"]] = np.nan
+    df.loc[::3, ["practice_driver_wear", "team_compound_prev_wear"]] = np.nan
     for name, model in model_ladder().items():
         pred = model.fit(df[C.FEATURES], df[C.TARGET]).predict(df[C.FEATURES])
         assert len(pred) == len(df) and np.isfinite(pred).all(), name
@@ -121,7 +130,8 @@ def test_history_uses_only_earlier_races():
         for driver in range(10):                # enough laps per tyre age for wear_rate
             for age in range(1, 21):
                 rows.append({"race_id": f"r{k}", "circuit": "A", "race_date": pd.Timestamp(date),
-                             "team": "X", "tyre_age": age, "track_temperature": 30.0 + k,
+                             "team": "X", "driver": f"D{driver}", "compound": "HARD",
+                             "tyre_age": age, "track_temperature": 30.0 + k,
                              "lap_duration": 90.0, C.TARGET: (k + 1) * 0.01 * age})
     df = pd.DataFrame(rows)
     out = add_history_features(df).groupby("race_id").first()
@@ -138,3 +148,11 @@ def test_fill_history_is_fitted_on_training_rows_only():
     out = FillHistory().fit(train).transform(other)
     assert out.loc[0, "circuit_prev_wear"] == 2.0     # training median, not 100
     assert list(out.first_visit) == [1.0, 0.0]
+
+
+def test_forecast_uses_the_race_window_only():
+    from f1tyres.forecast import VARIABLE, race_window_mean
+    hourly = {"time": [f"2025-03-16T{h:02d}:00" for h in range(24)],
+              VARIABLE: [float(h) for h in range(24)]}
+    start = pd.Timestamp("2025-03-16T04:00:00+00:00")
+    assert race_window_mean(hourly, start) == 4.5        # mean of 04:00 and 05:00

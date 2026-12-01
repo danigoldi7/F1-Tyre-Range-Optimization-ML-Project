@@ -68,11 +68,22 @@ STREET_CIRCUITS = {
 #   team_prev_wear          how hard this team's car was on its tyres in its last races
 #   softest_grade           softest C-grade Pirelli brought to this race
 #   grade_spread            softest minus hardest C-grade brought (how wide the choice is)
-CATEGORICAL = ["compound", "circuit", "team", "circuit_type"]
+#   forecast_air_temp       air temperature over the race window, as FORECAST the day
+#                           before (Open-Meteo, GFS model); see forecast.py
+#   driver                  driver (3-letter code)
+#   season                  the year
+#   team_compound_prev_wear this team's wear on this compound in its last races
+#   practice_driver_wear    wear rate from this driver's practice long runs on this
+#                           compound, this weekend (FP1-FP3, before the race)
+#   practice_team_wear      the same, pooled over the team's two cars
+#   driver_prev_wear        this driver's wear in their last races
+#   circuit_compound_prev_wear  wear on this compound at this circuit, earlier visits
+CATEGORICAL = ["compound", "circuit", "team", "circuit_type", "driver"]
 NUMERIC = [
     "c_grade", "tyre_age", "tyre_age_at_start", "stint_number", "lap_frac", "race_laps",
     "circuit_prev_wear", "circuit_prev_track_temp", "circuit_prev_lap_time", "team_prev_wear",
-    "softest_grade", "grade_spread",
+    "softest_grade", "grade_spread", "forecast_air_temp", "season", "team_compound_prev_wear",
+    "practice_driver_wear", "practice_team_wear", "driver_prev_wear", "circuit_compound_prev_wear",
 ]
 FEATURES = CATEGORICAL + NUMERIC
 

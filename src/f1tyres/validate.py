@@ -57,6 +57,14 @@ def check_raw(raw: dict[str, pd.DataFrame]) -> list[dict]:
     x = st.sort_values(["session_key", "driver_number", "stint_number"])
     overlap = (x.lap_start <= x.groupby(["session_key", "driver_number"]).lap_end.shift()).sum()
     add("no overlapping stints", f"{overlap} overlaps", overlap == 0)
+    fc = raw["forecast"]
+    missing = set(s.session_key) - set(fc.dropna(subset=["forecast_air_temp"]).session_key)
+    add("every race has a day-before forecast (Open-Meteo)", f"{len(missing)} missing", not missing)
+    measured = w[w.air_temperature > 0].groupby("session_key").air_temperature.median()
+    both = fc.set_index("session_key").forecast_air_temp.to_frame().join(measured, how="inner")
+    r = both.corr().iloc[0, 1]
+    mae = (both.forecast_air_temp - both.air_temperature).abs().mean()
+    add("forecast air temp tracks measured air temp", f"r = {r:.2f}, MAE = {mae:.1f} °C", r > 0.8)
     zeros = (w.track_temperature <= 0).sum()
     add("track temperature > 0 °C (glitches set to missing)", f"{zeros} zero readings", zeros == 0, "warn")
     return rows
@@ -70,6 +78,16 @@ def check_table(df: pd.DataFrame, raw: dict[str, pd.DataFrame]) -> list[dict]:
 
     add("clean laps >= 5,000 (course rule)", f"{len(df):,}", len(df) >= 5000)
     add("model features >= 10 (course rule)", str(len(C.FEATURES)), len(C.FEATURES) >= 10)
+    have_practice = df.practice_driver_wear.notna().mean()
+    add("laps with the driver's own practice wear on that compound",
+        f"{have_practice:.0%} (team fallback: {df.practice_team_wear.notna().mean():.0%})",
+        have_practice > 0.5, level="warn")
+    fp = raw.get("practice_sessions")
+    if fp is not None:
+        races = raw["sessions"].set_index("meeting_key").date_start
+        late = (pd.to_datetime(fp.date_start, utc=True) >= fp.meeting_key.map(races)).sum()
+        add("practice sessions all end before their race (no leakage)", f"{late} after the race",
+            late == 0)
     dup = df.duplicated(["session_key", "driver_number", "lap_number"]).sum()
     add("no duplicate laps", f"{dup}", dup == 0)
     add("target finite", f"{(~df[C.TARGET].notna()).sum()} missing", df[C.TARGET].notna().all())
