@@ -7,7 +7,7 @@ import pytest
 from f1tyres import config as C
 from f1tyres.clean import _grade, neutralised_laps
 from f1tyres.split import assign_split, race_ordered_folds
-from f1tyres.train import CompoundWearLine, model_ladder
+from f1tyres.train import CompoundWearLine, CompoundWearLineL1, model_ladder
 
 
 def test_grade_reads_the_compound_actually_used():
@@ -108,6 +108,15 @@ def _toy(n=400, seed=C.SEED):
 def test_wear_line_recovers_known_slopes():
     df = _toy()
     m = CompoundWearLine().fit(df[C.FEATURES], df[C.TARGET])
+    assert m.lines_["SOFT"][0] == pytest.approx(0.10, abs=0.01)
+    assert m.lines_["HARD"][0] == pytest.approx(0.03, abs=0.01)
+
+
+def test_l1_wear_line_resists_outliers():
+    df = _toy()
+    old = (df.tyre_age > df.tyre_age.quantile(0.9)).to_numpy()
+    df.loc[old & (np.arange(len(df)) % 4 == 0), C.TARGET] -= 4.0  # a few big negative glitches
+    m = CompoundWearLineL1().fit(df[C.FEATURES], df[C.TARGET])
     assert m.lines_["SOFT"][0] == pytest.approx(0.10, abs=0.01)
     assert m.lines_["HARD"][0] == pytest.approx(0.03, abs=0.01)
 

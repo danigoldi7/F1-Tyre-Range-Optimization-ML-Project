@@ -15,7 +15,7 @@ from sklearn.pipeline import Pipeline
 from f1tyres import config as C
 from f1tyres.features import preprocessor
 from f1tyres.split import split_frames
-from f1tyres.train import NOT_IN_MODELS, CompoundWearLine, cv_mae
+from f1tyres.train import NOT_IN_MODELS, CompoundWearLine, CompoundWearLineL1, cv_mae
 
 DROP = ("circuit", *NOT_IN_MODELS)
 
@@ -77,6 +77,7 @@ def candidates() -> dict:
     huber = {**REGULARISED, "objective": "huber", "alpha": 1.0}
     return {
         "rule (the bar)": CompoundWearLine(),
+        "rule, median fit (L1)": CompoundWearLineL1(),
         "LightGBM, defaults": _lgbm(),
         "1. LightGBM, MAE objective + regularised": _lgbm(**REGULARISED),
         "2. + loss only rises with tyre age": MonotoneLGBM(huber),

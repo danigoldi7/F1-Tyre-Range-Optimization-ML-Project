@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.dummy import DummyRegressor
-from sklearn.linear_model import RidgeCV
+from sklearn.linear_model import QuantileRegressor, RidgeCV
 from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.pipeline import Pipeline
 
@@ -45,13 +45,34 @@ class CompoundWearLine(BaseEstimator, RegressorMixin):
         return out
 
 
+class CompoundWearLineL1(CompoundWearLine):
+    """The same rule, fitted to the median (L1) instead of the mean (least squares).
+
+    We score with MAE, and the MAE-optimal prediction is the median, not the mean. Lap
+    losses have heavy tails (traffic, tyre saving: -4.6 to +5 s), and the outliers flatten
+    the least-squares line: for MEDIUM and HARD the median slope is 3-4x steeper. That flat
+    line is what made the least-squares rule too optimistic about old tyres.
+    """
+
+    def fit(self, X: pd.DataFrame, y):
+        y = np.asarray(y)
+        self.lines_ = {}
+        for comp in X["compound"].unique():
+            m = (X["compound"] == comp).to_numpy()
+            q = QuantileRegressor(quantile=0.5, alpha=0.0, solver="highs")
+            q.fit(X.loc[m, ["tyre_age"]].to_numpy(), y[m])
+            self.lines_[comp] = np.array([q.coef_[0], q.intercept_])  # polyfit order
+        self.fallback_ = float(np.median(y))
+        return self
+
+
 # Columns kept in the data but left out of every model. ``season``: the model trains on
 # 2023-24 and predicts 2025, a season it has never seen, so a number for the year can only
 # extrapolate. In ridge it shifted every 2025 prediction by +1.3 s/lap (MAE 0.85 -> 1.89).
 NOT_IN_MODELS = ("season",)
 
 # The rungs in the order of the course's ladder: prior, rule, linear, GBDT with defaults.
-LADDER_ORDER = ["mean", "compound_wear_line", "ridge_no_circuit", "ridge_all", "lightgbm_default"]
+LADDER_ORDER = ["mean", "compound_wear_line", "compound_wear_line_l1", "ridge_no_circuit", "ridge_all", "lightgbm_default"]
 
 
 def model_ladder() -> dict[str, Pipeline | BaseEstimator]:
@@ -63,6 +84,8 @@ def model_ladder() -> dict[str, Pipeline | BaseEstimator]:
     return {
         "mean": DummyRegressor(strategy="mean"),
         "compound_wear_line": CompoundWearLine(),
+        # Same rule fitted to the median: MAE is our metric, and lap losses are heavy-tailed.
+        "compound_wear_line_l1": CompoundWearLineL1(),
         # All 16 pre-race features, circuit identity included (one-hot).
         "ridge_all": ridge(drop=NOT_IN_MODELS),
         # Same, without circuit identity: with 1-2 past races per circuit, a circuit's
