@@ -218,3 +218,67 @@ def test_recency_study_reports_the_cv_chosen_halflife():
     assert row.cv_weighted == min(row["cv_hl_None"], row["cv_hl_6"])
     assert row.halflife in ("none", "6")                        # a label, never NaN or 6.0
     assert row.walk_weighted == row[f"walk_hl_{'None' if row.halflife == 'none' else 6}"]
+
+
+def _stint_laps(slopes=(0.10, 0.05, 0.02, 0.05), n_laps=20, seed=C.SEED):
+    """One stint per slope: loss = slope x age + small noise, two stints per circuit."""
+    rng = np.random.default_rng(seed)
+    base = _toy(n=1).iloc[0].to_dict()
+    rows = []
+    for k, slope in enumerate(slopes):
+        for age in range(1, n_laps + 1):
+            rows.append({**base, "race_id": f"r{k}", "driver": "VER", "stint_number": 1,
+                         "year": 2024, "round": k + 1, "race_date": pd.Timestamp("2024-03-01") + pd.Timedelta(days=7 * k),
+                         "circuit": f"C{k // 2}", "compound": "MEDIUM", "tyre_age": age,
+                         "lap_frac": age / 60, C.TARGET: slope * age + rng.normal(0, 0.02)})
+    return pd.DataFrame(rows)
+
+
+def test_stint_table_has_one_row_per_stint_with_its_wear_slope():
+    from f1tyres.stints import build_stints
+    laps = _stint_laps()
+    short = laps[laps.race_id == "r0"].head(4).assign(race_id="r9")   # too few laps: dropped
+    st = build_stints(pd.concat([laps, short], ignore_index=True))
+    assert list(st.race_id) == ["r0", "r1", "r2", "r3"]
+    assert st.wear_slope.to_numpy() == pytest.approx([0.10, 0.05, 0.02, 0.05], abs=0.005)
+    assert "tyre_age" not in st and st.n_laps.eq(20).all()
+
+
+def test_wear_slope_ignores_a_few_wild_laps():
+    from f1tyres.stints import wear_slope
+    age = np.arange(1, 21)
+    loss = 0.05 * age
+    loss[[16, 18]] -= 4.0                                              # traffic / tyre saving
+    assert wear_slope(age, loss) == pytest.approx(0.05, abs=0.005)
+
+
+def test_tyre_range_in_laps():
+    from f1tyres.stints import tyre_range
+    out = tyre_range(np.array([0.08, 0.02, 0.0, -0.01]), pit_loss=20, cap=60)
+    assert out == pytest.approx([np.sqrt(500), np.sqrt(2000), 60, 60])
+
+
+def test_circuit_adjustment_shrinks_toward_the_compound_median():
+    from f1tyres.stints import CircuitShrunkSlope, build_stints
+    st = build_stints(_stint_laps())
+    X, y = st, st.wear_slope
+    far = CircuitShrunkSlope(shrink=1e9).fit(X, y).predict(X)          # no circuit effect
+    near = CircuitShrunkSlope(shrink=0).fit(X, y).predict(X)           # circuit mean
+    assert far == pytest.approx([np.median(y)] * 4, abs=1e-6)
+    assert near[:2] == pytest.approx([0.075] * 2, abs=0.005)          # first circuit: (0.10 + 0.05) / 2
+    assert near[2:] == pytest.approx([0.035] * 2, abs=0.005)
+
+
+def test_every_stint_model_fits_and_predicts():
+    from f1tyres.stints import build_stints, stint_ladder
+    rng = np.random.default_rng(C.SEED)
+    st = build_stints(_stint_laps(slopes=tuple(rng.uniform(0.01, 0.12, 30))))
+    for name, model in stint_ladder(shrink=10).items():
+        pred = model.fit(st, st.wear_slope).predict(st)
+        assert len(pred) == len(st) and np.isfinite(pred).all(), name
+
+
+def test_split_half_agrees_on_clean_stints():
+    from f1tyres.stints import split_half
+    h = split_half(_stint_laps(slopes=(0.12, 0.08, 0.04, 0.02)))
+    assert h["slope_corr"] > 0.95 and h["slope_mae"] < 0.01
