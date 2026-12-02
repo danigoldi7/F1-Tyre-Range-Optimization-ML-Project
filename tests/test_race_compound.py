@@ -83,3 +83,13 @@ def test_practice_reference_uses_only_earlier_races():
     pd.testing.assert_frame_equal(ref.loc[:5, cols], later_changed.loc[:5, cols])   # row 5 sees rows 0-4 only
     assert np.isnan(ref.loc[0, "practice_ref_w3"])                                   # first race: no history
     assert ref.loc[4, "practice_ref_w3"] == 0.3                                      # median of 0.2, 0.3, 0.4
+
+
+def test_choose_skips_models_that_fail_the_guardrail():
+    from f1tyres.race_compound import choose
+
+    summary = pd.DataFrame({"model": ["compound_median", "grade_median", "fast_but_bad_on_soft", "safe"],
+                            "cv_range_mae_laps": [11.0, 10.9, 8.6, 9.1]})
+    guard = pd.DataFrame({"passes_guardrail": [False, False, True]},
+                         index=["grade_median", "fast_but_bad_on_soft", "safe"])
+    assert choose(summary, guard) == "safe"

@@ -42,7 +42,12 @@ HUBER_EPSILON = 1.35    # sklearn default: 95% efficiency on clean data, robust 
 ID_COLS = ["year", "round", "race_date", "circuit", "session_key"]
 NUMERIC = ["c_grade", "softest_grade", "grade_spread", "race_laps", "forecast_air_temp",
            "circuit_prev_track_temp", "circuit_prev_lap_time", "circuit_prev_wear",
-           "circuit_compound_prev_wear", "practice_field_wear", "practice_field_teams"]
+           "circuit_compound_prev_wear", "practice_field_wear", "practice_field_teams",
+           "practice_vs_ref"]
+# practice_vs_ref = practice_field_wear - practice_ref_w6: this weekend's practice against the
+# last 6 races, the practice model's input, given to every model so all see the same signal.
+# The small models' features: the four strongest by SHAP, with practice in its referenced form.
+TOP_NUMERIC = ["practice_vs_ref", "circuit_compound_prev_wear", "c_grade"]
 CATEGORICAL = ["compound", "circuit_type"]
 FEATURES = CATEGORICAL + NUMERIC
 
@@ -116,6 +121,7 @@ def add_practice_reference(table: pd.DataFrame) -> pd.DataFrame:
             out.loc[idx, "practice_ref_season"] = (season.practice_field_wear.median()
                                                    if len(season) >= SEASON_MIN_RACES
                                                    else before.practice_field_wear.tail(6).median())
+    out["practice_vs_ref"] = out.practice_field_wear - out.practice_ref_w6
     return out
 
 
@@ -346,14 +352,119 @@ def ridge_all() -> Pipeline:
                      ("model", RidgeCV(alphas=np.logspace(-2, 3, 11)))])
 
 
-def ladder(practice: dict) -> dict:
-    """The rungs; ``practice`` holds the practice model's k and reference (from pick_reference)."""
-    return {
+def ridge_top() -> Pipeline:
+    """Ridge on the strongest features only: practice vs its reference, circuit type, history, grade."""
+    return Pipeline([("prep", _prep(TOP_NUMERIC, CATEGORICAL)),
+                     ("model", RidgeCV(alphas=np.logspace(-2, 3, 11)))])
+
+
+def huber_all() -> Pipeline:
+    """Linear on all features, robust to the right-skewed target (section 4.4)."""
+    return Pipeline([("prep", _prep(NUMERIC, CATEGORICAL)), ("model", HuberRegressor(alpha=1.0, max_iter=2000))])
+
+
+def random_forest() -> Pipeline:
+    from sklearn.ensemble import RandomForestRegressor
+
+    return Pipeline([("prep", _prep(NUMERIC, CATEGORICAL)), ("model", RandomForestRegressor(
+        n_estimators=300, max_depth=3, min_samples_leaf=5, max_features=0.5, random_state=C.SEED, n_jobs=-1))])
+
+
+def lightgbm() -> Pipeline:
+    from lightgbm import LGBMRegressor
+
+    return Pipeline([("prep", _prep(NUMERIC, CATEGORICAL)), ("model", LGBMRegressor(
+        objective="l1", n_estimators=200, learning_rate=0.05, num_leaves=3, min_child_samples=10,
+        subsample=0.8, subsample_freq=1, colsample_bytree=0.8, random_state=C.SEED, verbose=-1))])
+
+
+def knn() -> Pipeline:
+    """The k most similar past races (on the strongest features, scaled), averaged."""
+    from sklearn.neighbors import KNeighborsRegressor
+
+    return Pipeline([("prep", _prep(TOP_NUMERIC, CATEGORICAL)), ("model", KNeighborsRegressor(n_neighbors=10))])
+
+
+# Light tuning, by CV inside 2023-24 only. Small grids: 93 rows can't support more.
+TUNING = {
+    "huber_all": (huber_all, {"model__alpha": [0.01, 1.0, 10.0, 100.0]}),
+    "random_forest": (random_forest, {"model__max_depth": [2, 3, 5], "model__min_samples_leaf": [5, 10]}),
+    "lightgbm": (lightgbm, {"model__num_leaves": [3, 7], "model__min_child_samples": [10, 20],
+                            "model__n_estimators": [100, 300]}),
+    "knn": (knn, {"model__n_neighbors": [3, 5, 10, 20]}),
+}
+
+
+def tune(train: pd.DataFrame) -> tuple[dict, pd.DataFrame]:
+    """Each tunable model's settings with the lowest train-CV range MAE (never looks at validation)."""
+    from itertools import product
+
+    rows, best = [], {}
+    for name, (factory, grid) in TUNING.items():
+        for values in product(*grid.values()):
+            params = dict(zip(grid, values))
+            score = cv_range_mae(factory().set_params(**params), train)
+            rows.append({"model": name, "params": params, "cv_range_mae_laps": score})
+            if name not in best or score < best[name][1]:
+                best[name] = (params, score)
+    grid = pd.DataFrame(rows).sort_values(["model", "cv_range_mae_laps"]).reset_index(drop=True)
+    return {name: params for name, (params, _) in best.items()}, grid
+
+
+def ladder(practice: dict, tuned: dict | None = None) -> dict:
+    """The rungs. ``practice``: the practice model's k and reference (pick_reference);
+    ``tuned``: each tunable model's settings (tune). Without ``tuned``, the defaults."""
+    tuned = tuned or {}
+    models = {
         "compound_median": CompoundMedian("compound"),
         "grade_median": CompoundMedian("c_grade"),
         "shrunk_practice": ShrunkPractice(**practice),
+        "ridge_top": ridge_top(),
         "ridge_all": ridge_all(),
     }
+    for name, (factory, _) in TUNING.items():
+        models[name] = factory().set_params(**tuned.get(name, {}))
+    return models
+
+
+def compound_errors(model, train: pd.DataFrame) -> pd.DataFrame:
+    """Range MAE per compound in CV inside 2023-24 and from 2023 to 2024 (train rows only)."""
+    first, second = (train[train.year == y] for y in C.TRAIN_YEARS)
+    out = {}
+    for setup, pairs in [("cv", [(train.iloc[a], train.iloc[b]) for a, b in race_ordered_folds(train)]),
+                         ("season_cross", [(first, second)])]:
+        parts = []
+        for fit_on, score_on in pairs:
+            p = clone(model).fit(fit_on, fit_on[TARGET]).predict(score_on)
+            parts.append(pd.DataFrame({"compound": score_on.compound.to_numpy(),
+                                       "err": np.abs(tyre_range(p) - tyre_range(score_on[TARGET]))}))
+        out[setup] = pd.concat(parts).groupby("compound").err.mean()
+    return pd.DataFrame(out)
+
+
+def guardrail_check(models: dict, train: pd.DataFrame, base: str = "compound_median") -> pd.DataFrame:
+    """The project card's guardrail, on train data only: which compounds each model does worse
+    than the rule on, in CV inside 2023-24 or from 2023 to 2024."""
+    rule = compound_errors(models[base], train)
+    rows = []
+    for name, model in models.items():
+        if name == base:
+            continue
+        e = compound_errors(model, train)
+        worse = [f"{c} ({s.replace('_', ' ')})" for s in e for c in e.index if e.loc[c, s] > rule.loc[c, s]]
+        rows.append({"model": name, "worse_than_rule_on": ", ".join(worse) or "none",
+                     "passes_guardrail": not worse})
+    return pd.DataFrame(rows).set_index("model")
+
+
+def choose(summary: pd.DataFrame, guard: pd.DataFrame, base: str = "compound_median") -> str:
+    """The selection rule, fixed before the results: among the models that pass the guardrail
+    (no compound worse than the rule, in CV and from 2023 to 2024), the lowest CV range MAE.
+    The baselines can't be chosen. Validation is read, never used to choose; the walk-forward
+    then confirms or rejects the choice."""
+    ok = guard.index[guard.passes_guardrail]
+    s = summary[summary.model.isin(ok) & (summary.model != "grade_median")]
+    return str(s.sort_values("cv_range_mae_laps").model.iloc[0])
 
 
 # --- Evaluation -------------------------------------------------------------------------
@@ -418,12 +529,19 @@ def run(laps: pd.DataFrame, practice: pd.DataFrame | None = None, log_mlflow: bo
     parts = split_frames(table)
     train, val = parts["train"], parts["val"]
     practice_params, practice_cv = pick_reference(train)
-    summary, preds = evaluate(ladder(practice_params), train, val)
+    tuned, tuning = tune(train)
+    models = ladder(practice_params, tuned)
+    summary, preds = evaluate(models, train, val)
     summary.attrs.update(n_train=len(train), n_val=len(val), k=practice_params["k"],
-                         reference=practice_params["reference"] or "fixed train median")
+                         reference=practice_params["reference"] or "fixed train median", tuned=tuned)
     seen = pd.concat([train, val])
+    guard = guardrail_check(models, train)
+    summary = summary.merge(guard, left_on="model", right_index=True, how="left")
+    summary.attrs.update(n_train=len(train), n_val=len(val), k=practice_params["k"],
+                         reference=practice_params["reference"] or "fixed train median", tuned=tuned)
     out = {"table": table, "summary": summary, "preds": preds, "practice": practice_params,
-           "practice_cv": practice_cv,
+           "practice_cv": practice_cv, "tuned": tuned, "tuning": tuning, "models": models,
+           "guardrail": guard, "chosen": choose(summary, guard),
            "val_diff_ci": paired_bootstrap(preds, "shrunk_practice", "compound_median"),
            "split_half": split_half(laps, seen), "practice_signal": practice_signal(seen),
            "practice_signal_train": practice_signal(train), "practice_signal_val": practice_signal(val)}
@@ -449,11 +567,14 @@ def _log(summary: pd.DataFrame) -> str:
     batch = uuid.uuid4().hex[:8]
     for row in summary.itertuples(index=False):
         with mlflow.start_run(run_name=row.model):
-            mlflow.set_tag("batch", batch)
+            mlflow.set_tags({"batch": batch,
+                             "passes_guardrail": str(getattr(row, "passes_guardrail", "baseline"))})
             mlflow.log_params({"model": row.model, "seed": C.SEED, "min_stints": MIN_STINTS,
                                "practice_k": summary.attrs["k"],
                                "practice_reference": summary.attrs["reference"],
-                               "n_train": summary.attrs["n_train"], "n_val": summary.attrs["n_val"]})
+                               "n_train": summary.attrs["n_train"], "n_val": summary.attrs["n_val"],
+                               **{f"hp_{k.split('__')[-1]}": v
+                                  for k, v in summary.attrs.get("tuned", {}).get(row.model, {}).items()}})
             mlflow.log_metrics({"val_range_mae_laps": row.range_mae_laps,
                                 "val_range_bias_laps": row.range_bias_laps,
                                 "val_slope_mae": row.slope_mae,

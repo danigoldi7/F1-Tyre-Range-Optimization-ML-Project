@@ -5,7 +5,7 @@
     normality_table(train)      Shapiro-Wilk, skew and tails per feature (and the target)
     shap_ridge(train, val)      mean |SHAP| per feature for the all-feature ridge
     tried_table(table, practice)  every practice idea we tried, scored the same four ways
-    compound_guardrails(table, k)  range MAE and bias per compound, rule vs practice model
+    compound_guardrails(table, models)  range MAE and bias per compound, rule vs each model
 """
 
 from __future__ import annotations
@@ -91,8 +91,8 @@ def shap_ridge(train: pd.DataFrame, val: pd.DataFrame) -> tuple[pd.DataFrame, pd
     return summary, sv_train[summary.index], raw
 
 
-def compound_guardrails(table: pd.DataFrame, practice: dict) -> pd.DataFrame:
-    """Range MAE and bias per compound, rule vs practice model, in all three evaluations.
+def compound_guardrails(table: pd.DataFrame, models: dict) -> pd.DataFrame:
+    """Range MAE and bias per compound, the rule vs each model in ``models``, three evaluations.
 
     bias = predicted range - true range: > 0 means the range is predicted too long, so the
     strategist would pit too late (the costly side).
@@ -120,15 +120,14 @@ def compound_guardrails(table: pd.DataFrame, practice: dict) -> pd.DataFrame:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for setup, run in setups.items():
-            rule, prac = run(R.CompoundMedian()), run(R.ShrunkPractice(**practice))
+            errs = {"rule": run(R.CompoundMedian()), **{n: run(m) for n, m in models.items()}}
             for comp in C.SLICKS:
-                r, p = rule[rule.compound == comp].err, prac[prac.compound == comp].err
-                rows.append({"evaluation": setup, "compound": comp, "rows": len(r),
-                             "rule_mae": r.abs().mean(), "practice_mae": p.abs().mean(),
-                             "rule_bias": r.mean(), "practice_bias": p.mean()})
-    out = pd.DataFrame(rows)
-    out["practice_better"] = out.practice_mae < out.rule_mae
-    return out.set_index(["evaluation", "compound"])
+                row = {"evaluation": setup, "compound": comp, "rows": int((errs["rule"].compound == comp).sum())}
+                for n, d in errs.items():
+                    e = d[d.compound == comp].err
+                    row[f"{n}_mae"], row[f"{n}_bias"] = e.abs().mean(), e.mean()
+                rows.append(row)
+    return pd.DataFrame(rows).set_index(["evaluation", "compound"])
 
 
 def practice_shift(table: pd.DataFrame) -> pd.DataFrame:
