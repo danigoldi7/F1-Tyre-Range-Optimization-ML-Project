@@ -87,7 +87,36 @@ def build_table(laps: pd.DataFrame, practice: pd.DataFrame | None = None) -> pd.
     out[TARGET] = [field_slope(g.get_group(k)) for k in out.index]
     out = out.reset_index().merge(practice_field(practice), on=["session_key", "compound"], how="left")
     out["practice_field_teams"] = out.practice_field_teams.fillna(0)
-    return out.sort_values(["race_date", "compound"]).reset_index(drop=True)
+    return add_practice_reference(out).sort_values(["race_date", "compound"]).reset_index(drop=True)
+
+
+REF_WINDOWS = (3, 6, 12)
+SEASON_MIN_RACES = 3     # same-season races needed before the season reference is used
+
+
+def add_practice_reference(table: pd.DataFrame) -> pd.DataFrame:
+    """Practice references per compound from EARLIER races only (practice is pre-race data).
+
+    practice_ref_w{n}    median practice wear on this compound over the last n earlier races
+                         that ran it, across seasons
+    practice_ref_season  the same over the earlier races of this season once there are
+                         SEASON_MIN_RACES of them; before that, the last 6 races
+
+    A season-wide shift in practice readings (2025: MEDIUM 0.139 -> 0.060) cancels against
+    these, where it doesn't against one fixed 2023-24 median. Never uses any race wear.
+    """
+    out = table.sort_values(["race_date", "compound"]).copy()
+    for _, g in out.groupby("compound"):
+        hist = g[["race_date", "year", "practice_field_wear"]].dropna()
+        for idx, row in g.iterrows():
+            before = hist[hist.race_date < row.race_date]
+            for n in REF_WINDOWS:
+                out.loc[idx, f"practice_ref_w{n}"] = before.practice_field_wear.tail(n).median()
+            season = before[before.year == row.year]
+            out.loc[idx, "practice_ref_season"] = (season.practice_field_wear.median()
+                                                   if len(season) >= SEASON_MIN_RACES
+                                                   else before.practice_field_wear.tail(6).median())
+    return out
 
 
 def split_half(laps: pd.DataFrame, table: pd.DataFrame) -> dict:
@@ -180,17 +209,28 @@ class ShrunkPractice(BaseEstimator, RegressorMixin):
     cap_q         (B) the predicted range may not exceed the compound's cap_q quantile of true
                   train ranges (a floor on the predicted slope). Guards the costly side: a
                   range predicted too long means pitting too late.
+    reference     None: practice is compared with the compound's fixed train median.
+                  A column name (e.g. "practice_ref_season"): with that row's reference from
+                  earlier races, so a season-wide shift in practice readings cancels.
     """
 
     B_GRID = np.linspace(0.0, 1.0, 201)   # search for b when fit_on="range" (s/lap per s/lap)
 
-    def __init__(self, k: float = 1.0, fit_on: str = "ls", cap_q: float | None = None):
+    def __init__(self, k: float = 1.0, fit_on: str = "ls", cap_q: float | None = None,
+                 reference: str | None = None):
         self.k = k
         self.fit_on = fit_on
         self.cap_q = cap_q
+        self.reference = reference
+
+    def _raw_deviation(self, X: pd.DataFrame) -> pd.Series:
+        ref = X.compound.map(self.practice_median_)
+        if self.reference is not None:
+            ref = X[self.reference].fillna(ref)        # no earlier race yet: the train median
+        return X.practice_field_wear - ref
 
     def _deviation(self, X: pd.DataFrame) -> pd.Series:
-        d = (X.practice_field_wear - X.compound.map(self.practice_median_)).clip(*self.dev_limits_)
+        d = self._raw_deviation(X).clip(*self.dev_limits_)
         teams = X.practice_field_teams.fillna(0)
         return d.fillna(0.0) * teams / (teams + self.k)
 
@@ -204,8 +244,7 @@ class ShrunkPractice(BaseEstimator, RegressorMixin):
         y = pd.Series(np.asarray(y, float), index=X.index)
         self.median_ = y.groupby(X.compound).median().to_dict()
         self.practice_median_ = X.groupby("compound").practice_field_wear.median().to_dict()
-        raw = (X.practice_field_wear - X.compound.map(self.practice_median_)).dropna()
-        self.dev_limits_ = tuple(raw.quantile([0.05, 0.95]))
+        self.dev_limits_ = tuple(self._raw_deviation(X).dropna().quantile([0.05, 0.95]))
         # Slope limits per compound: 5-95% of train; with cap_q, the slope floor is raised to
         # the slope whose range is the compound's cap_q quantile of true ranges.
         limits = {}
@@ -249,6 +288,21 @@ def pick_fix(train: pd.DataFrame, k_grid=K_GRID) -> tuple[dict, pd.DataFrame]:
     grid = pd.DataFrame(rows).sort_values("cv_range_mae_laps").reset_index(drop=True)
     best = grid.iloc[0]
     return {"k": float(best.k), "fit_on": best.fit_on, "cap_q": None if pd.isna(best.cap_q) else float(best.cap_q)}, grid
+
+
+REFERENCES = (None, *(f"practice_ref_w{n}" for n in REF_WINDOWS), "practice_ref_season")
+
+
+def pick_reference(train: pd.DataFrame, k_grid=(1, 3)) -> tuple[dict, pd.DataFrame]:
+    """The practice reference (and k) with the lowest train-CV range MAE; least-squares b, no cap."""
+    rows = [{"reference": ref or "fixed train median", "k": k,
+             "cv_range_mae_laps": cv_range_mae(ShrunkPractice(k, reference=ref), train),
+             "season_cross_range_mae_laps": season_cross_range_mae(ShrunkPractice(k, reference=ref), train)}
+            for ref in REFERENCES for k in k_grid]
+    grid = pd.DataFrame(rows).sort_values("cv_range_mae_laps").reset_index(drop=True)
+    best = grid.iloc[0]
+    ref = None if best.reference == "fixed train median" else best.reference
+    return {"k": float(best.k), "reference": ref}, grid
 
 
 def walk_forward(table: pd.DataFrame, models: dict, start_year: int = 2024) -> pd.DataFrame:

@@ -70,3 +70,16 @@ def test_range_cap_holds_even_for_extreme_practice():
     pred = pd.Series(tyre_range(m.predict(wild)), index=t.index)
     cap = pd.Series(tyre_range(t.field_slope)).groupby(t.compound).quantile(0.9)
     assert (pred <= t.compound.map(cap) + 1e-6).all()
+
+
+def test_practice_reference_uses_only_earlier_races():
+    from f1tyres.race_compound import add_practice_reference
+
+    t = pd.DataFrame({"race_date": pd.date_range("2025-03-01", periods=8, freq="14D"), "year": 2025,
+                      "compound": "MEDIUM", "practice_field_wear": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]})
+    ref = add_practice_reference(t)
+    later_changed = add_practice_reference(t.assign(practice_field_wear=t.practice_field_wear.where(t.index < 5, 9.0)))
+    cols = ["practice_ref_w3", "practice_ref_w6", "practice_ref_w12", "practice_ref_season"]
+    pd.testing.assert_frame_equal(ref.loc[:5, cols], later_changed.loc[:5, cols])   # row 5 sees rows 0-4 only
+    assert np.isnan(ref.loc[0, "practice_ref_w3"])                                   # first race: no history
+    assert ref.loc[4, "practice_ref_w3"] == 0.3                                      # median of 0.2, 0.3, 0.4
