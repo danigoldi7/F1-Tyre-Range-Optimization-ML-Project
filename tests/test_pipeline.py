@@ -282,3 +282,18 @@ def test_split_half_agrees_on_clean_stints():
     from f1tyres.stints import split_half
     h = split_half(_stint_laps(slopes=(0.12, 0.08, 0.04, 0.02)))
     assert h["slope_corr"] > 0.95 and h["slope_mae"] < 0.01
+
+
+def test_stint_metrics_scores_rate_and_total_per_stint():
+    from f1tyres.errors import stint_metrics
+    laps = _stint_laps(slopes=(0.10, 0.05, 0.02, 0.05))
+    short = laps[laps.race_id == "r0"].head(4).assign(race_id="r9")     # no measurable rate
+    laps = pd.concat([laps, short], ignore_index=True)
+    perfect = laps[C.TARGET].to_numpy()
+    flat = 0.05 * laps.tyre_age.to_numpy()                             # one rate for every stint
+    out = stint_metrics(laps, {"perfect": perfect, "flat": flat})
+    assert out.loc["perfect", ["lap_mae", "rate_mae", "stint_total_mae_s"]].tolist() == [0, 0, 0]
+    assert out.loc["flat", "stints"] == 5 and out.loc["flat", "stints_with_rate"] == 4
+    assert out.loc["flat", "rate_mae"] == pytest.approx((0.05 + 0 + 0.03 + 0) / 4, abs=0.005)
+    # first stint: actual 0.10 x (1+...+20) = 21 s, predicted 10.5 s
+    assert out.loc["flat", "stint_total_mae_s"] > out.loc["flat", "stint_lap_mae_s"]
