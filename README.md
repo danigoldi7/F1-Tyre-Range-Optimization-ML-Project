@@ -6,12 +6,31 @@ Final project, TCDS27 Advanced Data Science — Daniel Goldberg & Lior Sarid.
 
 | Path | What |
 |---|---|
-| `F1_api.ipynb` | Downloads race data from the [OpenF1 API](https://openf1.org) (2023–2026) and Pirelli C1–C6 compound grades ([ARIS](https://github.com/AnassNadeem/ARIS)) |
+| `Checkpoint_2Dec.ipynb` | **The 5-minute checkpoint (2.12):** project card, baseline ladder as MLflow runs, slice table with the finding, next hypothesis |
+| `EDA_Pipeline.ipynb` | Checkpoint: cleaning funnel, EDA, race-ordered split, baseline ladder and first validation MAE |
+| `F1_api.ipynb` | Downloads Grand Prix race data from the [OpenF1 API](https://openf1.org) (2023 through Qatar 2026, 29 Nov; the 2026 season is still in progress) and Pirelli C1–C6 compound grades ([ARIS](https://github.com/AnassNadeem/ARIS)) |
 | `data/raw/openf1/` | API response cache, one gzipped JSON per endpoint and race |
 | `data/raw/*.parquet` | One combined table per endpoint, plus `pirelli_compounds.parquet` |
+| `data/raw/openf1_practice/`, `openf1_practice_*.parquet`, `practice_wear.parquet` | Practice sessions (FP1–FP3) laps and stints from OpenF1, and the wear rate of each driver's/team's practice long runs (rebuilt with `uv run python -m f1tyres.practice`) |
+| `data/raw/openmeteo/`, `openmeteo_forecast.parquet` | Day-before weather forecast per race from [Open-Meteo](https://open-meteo.com/) (cached API answers; rebuilt with `uv run python -m f1tyres.forecast`) |
 | `docs/` | Project proposal (`F1_Project_Proposal.pptx`) and the scripts that made it |
 
 The data is committed, so you don't have to download it again. Rerunning `F1_api.ipynb` reads from the cache and only fetches races that are missing.
+
+## Quick start (for testers and graders)
+
+All the data is in the repository (`data/raw/`), so nothing is downloaded and no API key is needed.
+
+```bash
+git clone https://github.com/danigoldi7/F1-Tyre-Range-Optimization-ML-Project.git
+cd F1-Tyre-Range-Optimization-ML-Project
+uv sync                      # exact locked versions (see Setup below to install uv)
+uv run jupyter lab           # open EDA_Pipeline.ipynb -> Run All (about 1 minute)
+```
+
+Without uv: `python3.12 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt && pip install -e .`, then `jupyter lab`.
+
+On **Google Colab**: run `!git clone https://github.com/danigoldi7/F1-Tyre-Range-Optimization-ML-Project.git && cd F1-Tyre-Range-Optimization-ML-Project && pip install -q -e .`, then `%cd F1-Tyre-Range-Optimization-ML-Project` and run the notebook cells. The notebook imports from `src/` even when the package isn't installed.
 
 ## Setup
 
@@ -27,6 +46,19 @@ Dependencies are managed with [uv](https://docs.astral.sh/uv/) and locked in `uv
 
 3. Open the notebooks with the project environment: `uv run jupyter lab`.
 
+## Run the pipeline
+
+```bash
+uv run python -m f1tyres.forecast # day-before weather forecasts (cached; only fetches new races)
+uv run python -m f1tyres.practice # practice long-run wear (cached; first download ~20 min)
+uv run python -m f1tyres.clean   # raw parquet -> data/processed/model_laps.parquet (~10 s)
+uv run python -m f1tyres.validate # data checks on the raw and cleaned data (0 failures expected)
+uv run python -m f1tyres.train   # baseline ladder, validation MAE, logged to MLflow
+uv run pytest                    # checks on cleaning, split and models
+```
+
+Or open `EDA_Pipeline.ipynb` and *Run All*. It does both steps and shows the results.
+
 **macOS only:** LightGBM needs OpenMP. If `import lightgbm` fails, run `brew install libomp`.
 
 ## Layout
@@ -34,12 +66,55 @@ Dependencies are managed with [uv](https://docs.astral.sh/uv/) and locked in `uv
 | Path | What |
 |---|---|
 | `pyproject.toml`, `uv.lock`, `.python-version` | Dependencies, locked versions, Python 3.12 |
+| `requirements.txt` | The same locked versions for pip users, made with `uv export --no-hashes --no-emit-project` |
 | `src/f1tyres/` | Pipeline code: `config`, `clean`, `features`, `split`, `train` |
 | `data/processed/` | Tables built by the pipeline (not committed; rebuilt on every run) |
 | `tests/` | Tests, run with `uv run pytest` |
-| `mlruns/` | MLflow runs (not committed); browse with `uv run mlflow ui` |
+| `mlflow.db`, `mlruns/` | MLflow runs (not committed); browse with `uv run mlflow ui --backend-store-uri sqlite:///mlflow.db` |
+
+## What the notebook does
+
+`EDA_Pipeline.ipynb` tells the story top to bottom. Each code cell has a one-line note above it.
+
+| Section | What happens |
+|---|---|
+| Setup | Load libraries and our code from `src/` |
+| 1. Clean the data | Grand Prix races only (no qualifying, practice or sprints). Keep only laps that reflect tyre wear (no pit, safety-car, wet or traffic laps) and compute the target: seconds lost vs the stint's first laps, fuel-corrected |
+| 2. What's left | Size of the clean table (≈74k laps, 81 races), the 24 pre-race features (23 used by the models) and what each means, missing values |
+| 3. EDA | Wear by compound, Pirelli grade, circuit, temperature; a race strategy chart; which tracks eat tyres; when a stint has lost a pit stop's worth of time; circuit coverage and street vs permanent tracks |
+| 4. The split | Train 2023–24, validation 2025 rounds 1–12, test 2025 rounds 13–24 (closed), 2026 stress test |
+| 5. Baselines | The ladder (prior, rule, ridge, LightGBM defaults) in sklearn Pipelines; first validation MAE: **0.684 s/lap** (one wear line per compound). A feature ablation on train-CV shows which features help |
+| 6. Next steps | Plan for the final submission |
+
+## What the code in `src/f1tyres/` does
+
+| File | Job |
+|---|---|
+| `config.py` | Paths, random seed, cleaning thresholds, split years, feature list: every setting in one place |
+| `clean.py` | Raw OpenF1 race tables → one clean lap per row, with the target and the 24 pre-race features (history features use earlier races only). Run alone: `uv run python -m f1tyres.clean` |
+| `split.py` | Labels each race train / val / test / stress and builds time-ordered CV folds, so the model never trains on the future |
+| `features.py` | The preprocessing Pipeline (fill missing values, one-hot encode, scale, wear terms), fitted on training data only to avoid leakage |
+| `train.py` | The baseline models, scoring on validation, train-CV feature ablation, and MLflow logging. Run alone: `uv run python -m f1tyres.train` |
+| `errors.py` | Error analysis: slice validation errors by a column (e.g. tyre age) and compare models' MAE and bias |
+| `practice.py` | Practice long-run wear per driver and team, per compound, from the same weekend's FP1–FP3 (a pre-race input; the rows stay race laps) |
+| `forecast.py` | Third data source: the air temperature forecast the day before each race (Open-Meteo, GFS model), averaged over the race window |
+| `validate.py` | Automatic data checks (completeness, duplicates, race-only sessions, course size rules, history looks only backwards). Run alone: `uv run python -m f1tyres.validate` |
+
+## Data coverage and known gaps
+
+- **Races only as rows:** every lap we predict is from a Grand Prix race. Qualifying and sprints are never used. Practice long runs (FP1–FP3, before the race) are used only as a pre-race input.
+- **2023–2025 complete**, 70 races. **2026: 22 races, through Qatar (29 Nov 2026)**. Bahrain and Saudi Arabia 2026 were cancelled, and Abu Dhabi (6 Dec) hadn't been raced when the data was downloaded. 2026 is only a stress test, never used for training or model choice.
+- **Miami 2025:** OpenF1 itself is missing about 40% of its laps. The laps that exist are used.
+- **Pirelli grades** are missing for some 2026 races (no published nomination in the ARIS file yet); they're left missing, never guessed.
 
 ## Data licences
 
 - OpenF1: CC BY-NC-SA 4.0 (non-commercial, educational use)
 - ARIS `nominations.json`: MIT
+- Weather forecasts: [Weather data by Open-Meteo.com](https://open-meteo.com/), CC BY 4.0 (free tier, non-commercial use)
+
+## Use of AI tools
+
+We used Claude (Claude Code) as a coding assistant: to scaffold the `src/f1tyres` modules
+(cleaning filters, race-ordered split, baseline ladder), write tests, and draft the checkpoint
+notebook. We reviewed and ran every step, and checked each claim in the notebook against its output.

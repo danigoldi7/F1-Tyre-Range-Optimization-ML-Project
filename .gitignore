@@ -9,7 +9,17 @@ __pycache__/
 .ipynb_checkpoints/
 .venv*/
 venv/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets: never commit keys, tokens or passwords (none are used today; OpenF1 is open)
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.*
+credentials*.json
 
 # Office lock files, partial downloads, Node
 ~$*
@@ -21,3 +31,4 @@ mlruns/
 mlartifacts/
 data/processed/*
 !data/processed/.gitkeep
+mlflow.db
