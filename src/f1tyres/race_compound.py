@@ -1,0 +1,355 @@
+"""Race x compound target: one wear rate per race and compound, pooled over the whole field.
+
+Why: on single stints the compound explains 2% of the wear-rate variance and the race 30-40%,
+and 57% of per-lap ``loss_s`` variance is the stint's reference offset (its first laps), not
+wear. The strategist plans per race and compound, before the race, so this is the unit:
+
+    unit     one race x compound with >= MIN_STINTS measurable stints
+    target   field_slope: seconds lost per lap of tyre age, fitted on all the field's laps on
+             that compound with a free offset per stint (laps and tyre age are centred within
+             each stint), robust Huber fit. The stint offset absorbs the reference-lap noise,
+             and pooling ~10-20 stints averages out driver-to-driver noise.
+    metric   MAE in laps of tyre range (stints.tyre_range), and skill vs the compound median
+
+Features are race x compound constants known before the race; the new one is
+``practice_field_wear``: this weekend's practice long-run wear on the compound, the median
+over teams (the per-driver version exists for only 34% of laps; the field version for most).
+
+    uv run python -m f1tyres.race_compound    # the race x compound ladder, logged to MLflow
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+from sklearn.base import BaseEstimator, RegressorMixin, clone
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import HuberRegressor, RidgeCV
+from sklearn.metrics import mean_absolute_error
+from sklearn.pipeline import Pipeline, make_pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+from f1tyres import config as C
+from f1tyres.split import race_ordered_folds, split_frames
+from f1tyres.stints import MIN_AGE_SPAN, STINT_KEY, range_mae, tyre_range
+
+KEY = ["race_id", "compound"]
+TARGET = "field_slope"
+MIN_STINTS = 3          # fewer stints can't separate the compound from one car
+HUBER_EPSILON = 1.35    # sklearn default: 95% efficiency on clean data, robust to wild laps
+
+ID_COLS = ["year", "round", "race_date", "circuit", "session_key"]
+NUMERIC = ["c_grade", "softest_grade", "grade_spread", "race_laps", "forecast_air_temp",
+           "circuit_prev_track_temp", "circuit_prev_lap_time", "circuit_prev_wear",
+           "circuit_compound_prev_wear", "practice_field_wear", "practice_field_teams"]
+CATEGORICAL = ["compound", "circuit_type"]
+FEATURES = CATEGORICAL + NUMERIC
+
+
+# --- Target -----------------------------------------------------------------------------
+
+def measurable_laps(laps: pd.DataFrame) -> pd.DataFrame:
+    """Laps of stints with enough laps over enough tyre age (the stint-level rule)."""
+    g = laps.groupby(STINT_KEY, sort=False).tyre_age
+    ok = (g.transform("size") >= C.MIN_STINT_LAPS) & (g.transform("max") - g.transform("min") >= MIN_AGE_SPAN)
+    return laps[ok]
+
+
+def field_slope(laps: pd.DataFrame) -> float:
+    """Pooled within-stint wear slope: each stint gets its own offset, all share one slope."""
+    g = laps.groupby(STINT_KEY, sort=False)
+    x = (laps.tyre_age - g.tyre_age.transform("mean")).to_numpy(float)
+    y = (laps[C.TARGET] - g[C.TARGET].transform("mean")).to_numpy(float)
+    fit = HuberRegressor(epsilon=HUBER_EPSILON, fit_intercept=False, alpha=0.0, max_iter=500)
+    return float(fit.fit(x[:, None], y).coef_[0])
+
+
+def practice_field(raw_practice: pd.DataFrame) -> pd.DataFrame:
+    """Practice long-run wear per race session and compound: median over teams."""
+    team = raw_practice.dropna(subset=["practice_team_wear"]).drop_duplicates(
+        ["session_key", "team_name", "compound"])
+    return (team.groupby(["session_key", "compound"]).practice_team_wear
+            .agg(practice_field_wear="median", practice_field_teams="size").reset_index())
+
+
+def build_table(laps: pd.DataFrame, practice: pd.DataFrame | None = None) -> pd.DataFrame:
+    """One row per race x compound: its pre-race features and the pooled target."""
+    if practice is None:
+        practice = pd.read_parquet(C.RAW_DIR / "practice_wear.parquet")
+    laps = measurable_laps(laps)
+    g = laps.groupby(KEY, sort=False)
+    base = [c for c in ID_COLS + FEATURES if c in laps and c not in KEY]
+    out = g[base].first()
+    out["n_stints"] = laps.drop_duplicates(STINT_KEY).groupby(KEY).size()
+    out["n_laps"] = g.size()
+    out = out[out.n_stints >= MIN_STINTS]
+    out[TARGET] = [field_slope(g.get_group(k)) for k in out.index]
+    out = out.reset_index().merge(practice_field(practice), on=["session_key", "compound"], how="left")
+    out["practice_field_teams"] = out.practice_field_teams.fillna(0)
+    return out.sort_values(["race_date", "compound"]).reset_index(drop=True)
+
+
+def split_half(laps: pd.DataFrame, table: pd.DataFrame) -> dict:
+    """How reliable the target is: the slope from half the stints vs the other half.
+
+    Stints are split alternately within each race x compound. Each half has half the stints,
+    so the disagreement overstates the noise in the full target (roughly by sqrt 2 for the
+    slope).
+    """
+    laps = measurable_laps(laps)
+    laps = laps[laps.set_index(KEY).index.isin(table.set_index(KEY).index)]
+    rows = []
+    for k, s in laps.groupby(KEY):
+        ids = s[STINT_KEY].drop_duplicates()
+        if len(ids) < 2 * 2:
+            continue
+        half = ids.iloc[::2].merge(s, on=STINT_KEY), ids.iloc[1::2].merge(s, on=STINT_KEY)
+        rows.append((field_slope(half[0]), field_slope(half[1])))
+    a, b = np.array(rows).T
+    return {"pairs": len(rows), "slope_corr": float(np.corrcoef(a, b)[0, 1]),
+            "slope_mae": float(np.abs(a - b).mean()),
+            "range_mae_laps": float(np.abs(tyre_range(a) - tyre_range(b)).mean())}
+
+
+# --- The first check: does practice say anything about the race? ------------------------
+
+def practice_signal(table: pd.DataFrame) -> pd.DataFrame:
+    """Correlation of practice field wear with the race target, within each compound.
+
+    Both are centred on their compound's median first, so the compound itself (which the
+    rule already knows) can't make the correlation.
+    """
+    t = table.dropna(subset=["practice_field_wear"])
+    rows = []
+    for name, part in [("all (within compound)", t), *[(c, t[t.compound == c]) for c in C.SLICKS]]:
+        dx = part.practice_field_wear - part.groupby("compound").practice_field_wear.transform("median")
+        dy = part[TARGET] - part.groupby("compound")[TARGET].transform("median")
+        rows.append({"compound": name, "rows": len(part),
+                     "pearson": dx.corr(dy), "spearman": dx.corr(dy, method="spearman")})
+    return pd.DataFrame(rows).set_index("compound")
+
+
+# --- Models -----------------------------------------------------------------------------
+
+class CompoundMedian(BaseEstimator, RegressorMixin):
+    """The rule: every race wears a compound at that compound's median rate."""
+
+    def __init__(self, by: str = "compound"):
+        self.by = by
+
+    def fit(self, X: pd.DataFrame, y):
+        y = pd.Series(np.asarray(y, float), index=X.index)
+        self.values_ = y.groupby(X[self.by]).median().to_dict()
+        self.by_compound_ = y.groupby(X["compound"]).median().to_dict()
+        self.fallback_ = float(y.median())
+        return self
+
+    def predict(self, X: pd.DataFrame):
+        p = X[self.by].map(self.values_)
+        p = p.fillna(X["compound"].map(self.by_compound_)).fillna(self.fallback_)
+        return p.to_numpy(float)
+
+
+def _prep(numeric: list[str], categorical: list[str]) -> ColumnTransformer:
+    # keep_empty_features: early CV folds have no circuit history at all (2023 = first visits)
+    num = make_pipeline(SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
+                        StandardScaler())
+    return ColumnTransformer([("num", num, numeric),
+                              ("cat", OneHotEncoder(handle_unknown="ignore"), categorical)])
+
+
+class ShrunkPractice(BaseEstimator, RegressorMixin):
+    """The rule plus this weekend's practice, trusted by how many teams ran the compound.
+
+    deviation = practice_field_wear - the compound's median practice wear (train), clipped to
+    its 5-95% range so one wild run can't set a race, then weighted by teams / (teams + k).
+    The race prediction is the compound median + b * weighted deviation, b fitted by least
+    squares on train, clipped to the compound's 5-95% train range.
+
+    b is refitted for every k, so k sets how much LESS a practice value run by few teams counts
+    than one run by many: k = 0 counts them all the same, a large k makes the weight
+    proportional to the number of teams. (The no-practice fallback is the rule itself.)
+    ``k`` is chosen by train-CV (``pick_k``).
+    """
+
+    def __init__(self, k: float = 1.0):
+        self.k = k
+
+    def _deviation(self, X: pd.DataFrame) -> pd.Series:
+        d = (X.practice_field_wear - X.compound.map(self.practice_median_)).clip(*self.dev_limits_)
+        teams = X.practice_field_teams.fillna(0)
+        return d.fillna(0.0) * teams / (teams + self.k)
+
+    def fit(self, X: pd.DataFrame, y):
+        y = pd.Series(np.asarray(y, float), index=X.index)
+        self.median_ = y.groupby(X.compound).median().to_dict()
+        self.practice_median_ = X.groupby("compound").practice_field_wear.median().to_dict()
+        raw = (X.practice_field_wear - X.compound.map(self.practice_median_)).dropna()
+        self.dev_limits_ = tuple(raw.quantile([0.05, 0.95]))
+        d, resid = self._deviation(X), y - X.compound.map(self.median_)
+        self.coef_ = float((d * resid).sum() / (d * d).sum()) if (d != 0).any() else 0.0
+        self.limits_ = {c: tuple(g.quantile([0.05, 0.95])) for c, g in y.groupby(X.compound)}
+        return self
+
+    def predict(self, X: pd.DataFrame):
+        p = X.compound.map(self.median_) + self.coef_ * self._deviation(X)
+        lo = X.compound.map({c: v[0] for c, v in self.limits_.items()})
+        hi = X.compound.map({c: v[1] for c, v in self.limits_.items()})
+        return p.clip(lo, hi).to_numpy(float)
+
+
+K_GRID = (0, 1, 3, 6, 12, 1e9)
+
+
+def pick_k(train: pd.DataFrame, grid=K_GRID) -> tuple[float, dict]:
+    """The practice shrinkage with the lowest train-CV range MAE (never looks at validation)."""
+    scores = {k: cv_range_mae(ShrunkPractice(k), train) for k in grid}
+    return min(scores, key=scores.get), scores
+
+
+def ridge_all() -> Pipeline:
+    return Pipeline([("prep", _prep(NUMERIC, CATEGORICAL)),
+                     ("model", RidgeCV(alphas=np.logspace(-2, 3, 11)))])
+
+
+def ladder(k: float) -> dict:
+    return {
+        "compound_median": CompoundMedian("compound"),
+        "grade_median": CompoundMedian("c_grade"),
+        "shrunk_practice": ShrunkPractice(k),
+        "ridge_all": ridge_all(),
+    }
+
+
+# --- Evaluation -------------------------------------------------------------------------
+
+def cv_range_mae(model, train: pd.DataFrame, n_folds: int = 4) -> float:
+    """Range MAE (laps) over the race-ordered folds inside 2023-24."""
+    scores = []
+    for tr, va in race_ordered_folds(train, n_folds=n_folds):
+        fitted = clone(model).fit(train.iloc[tr], train[TARGET].iloc[tr])
+        scores.append(range_mae(train[TARGET].iloc[va], fitted.predict(train.iloc[va])))
+    return float(np.mean(scores))
+
+
+def season_cross_range_mae(model, train: pd.DataFrame) -> float:
+    """Fit on 2023, score 2024: does the model carry into a season it has never seen?"""
+    first, second = (train[train.year == y] for y in C.TRAIN_YEARS)
+    return range_mae(second[TARGET], clone(model).fit(first, first[TARGET]).predict(second))
+
+
+def evaluate(models: dict, train: pd.DataFrame, val: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Fit on train rows, score val rows. Returns the summary and per-row predictions."""
+    y, true_range = val[TARGET], tyre_range(val[TARGET])
+    preds = val[["race_id", "circuit", "compound", "n_stints", TARGET]].assign(true_range=true_range)
+    rows = []
+    for name, model in models.items():
+        fitted = clone(model).fit(train, train[TARGET])
+        p = fitted.predict(val)
+        preds[f"{name}|slope"], preds[f"{name}|range"] = p, tyre_range(p)
+        rows.append({
+            "model": name,
+            "range_mae_laps": range_mae(y, p),
+            "range_bias_laps": float(np.mean(tyre_range(p) - true_range)),
+            "slope_mae": mean_absolute_error(y, p),
+            "cv_range_mae_laps": cv_range_mae(model, train),
+            "season_cross_range_mae_laps": season_cross_range_mae(model, train),
+            "train_range_mae_laps": range_mae(train[TARGET], fitted.predict(train)),
+        })
+    out = pd.DataFrame(rows)
+    rule = out.set_index("model").loc["compound_median"]
+    out["val_skill"] = 1 - out.range_mae_laps / rule.range_mae_laps
+    out["cv_skill"] = 1 - out.cv_range_mae_laps / rule.cv_range_mae_laps
+    out["season_cross_skill"] = 1 - out.season_cross_range_mae_laps / rule.season_cross_range_mae_laps
+    return out.sort_values("range_mae_laps").reset_index(drop=True), preds
+
+
+def paired_bootstrap(preds: pd.DataFrame, model: str, base: str, n: int = 5000,
+                     level: float = 0.90) -> dict:
+    """Range-MAE difference (model - base) on validation, with a CI from resampling races."""
+    err = lambda m: (preds[f"{m}|range"] - preds.true_range).abs()
+    by_race = (err(model) - err(base)).groupby(preds.race_id).agg(["sum", "size"])
+    rng = np.random.default_rng(C.SEED)
+    draws = rng.integers(0, len(by_race), (n, len(by_race)))
+    s, c = by_race["sum"].to_numpy()[draws].sum(1), by_race["size"].to_numpy()[draws].sum(1)
+    lo, hi = np.quantile(s / c, [(1 - level) / 2, (1 + level) / 2])
+    return {"diff_laps": float(by_race["sum"].sum() / by_race["size"].sum()), "lo": float(lo), "hi": float(hi),
+            "level": level, "races": len(by_race)}
+
+
+def run(laps: pd.DataFrame, practice: pd.DataFrame | None = None, log_mlflow: bool = True) -> dict:
+    """The race x compound ladder on the static split (train 2023-24, validation 2025 r1-12)."""
+    table = build_table(laps, practice)
+    parts = split_frames(table)
+    train, val = parts["train"], parts["val"]
+    k, k_cv = pick_k(train)
+    summary, preds = evaluate(ladder(k), train, val)
+    summary.attrs.update(n_train=len(train), n_val=len(val), k=k)
+    seen = pd.concat([train, val])
+    out = {"table": table, "summary": summary, "preds": preds, "k": k, "k_cv": k_cv,
+           "val_diff_ci": paired_bootstrap(preds, "shrunk_practice", "compound_median"),
+           "split_half": split_half(laps, seen), "practice_signal": practice_signal(seen),
+           "practice_signal_train": practice_signal(train), "practice_signal_val": practice_signal(val)}
+    if log_mlflow:
+        out["mlflow_batch"] = _log(summary)
+    return out
+
+
+MLFLOW_EXPERIMENT = "race-compound"
+
+
+def _log(summary: pd.DataFrame) -> str:
+    import os
+    import uuid
+
+    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+    import mlflow
+
+    from f1tyres.train import MLFLOW_URI
+
+    mlflow.set_tracking_uri(MLFLOW_URI)
+    mlflow.set_experiment(MLFLOW_EXPERIMENT)
+    batch = uuid.uuid4().hex[:8]
+    for row in summary.itertuples(index=False):
+        with mlflow.start_run(run_name=row.model):
+            mlflow.set_tag("batch", batch)
+            mlflow.log_params({"model": row.model, "seed": C.SEED, "min_stints": MIN_STINTS,
+                               "practice_k": summary.attrs["k"],
+                               "n_train": summary.attrs["n_train"], "n_val": summary.attrs["n_val"]})
+            mlflow.log_metrics({"val_range_mae_laps": row.range_mae_laps,
+                                "val_range_bias_laps": row.range_bias_laps,
+                                "val_slope_mae": row.slope_mae,
+                                "val_skill": row.val_skill,
+                                "cv_range_mae_laps": row.cv_range_mae_laps,
+                                "cv_skill": row.cv_skill,
+                                "season_cross_range_mae_laps": row.season_cross_range_mae_laps,
+                                "season_cross_skill": row.season_cross_skill,
+                                "train_range_mae_laps": row.train_range_mae_laps})
+    return batch
+
+
+def main() -> None:
+    laps = pd.read_parquet(C.MODEL_TABLE)
+    out = run(laps)
+    s, h = out["summary"], out["split_half"]
+    t = out["table"]
+    print(f"Race x compound rows: {len(t)} ({s.attrs['n_train']} train, {s.attrs['n_val']} val); "
+          f"median {t.n_stints.median():.0f} stints each; practice field wear for "
+          f"{t.practice_field_wear.notna().mean():.0%}.")
+    print(f"Split-half ({h['pairs']} rows): slope corr {h['slope_corr']:.2f}, "
+          f"range disagreement {h['range_mae_laps']:.1f} laps")
+    for name in ["practice_signal_train", "practice_signal_val"]:
+        print(f"\nPractice vs race wear, {name.rsplit('_', 1)[1]}:")
+        print(out[name].round(2).to_string())
+    print(f"\nPractice shrinkage k chosen by train-CV: {out['k']:g} teams "
+          f"(CV range MAE: {', '.join(f'{k:g}: {v:.2f}' for k, v in out['k_cv'].items())})")
+    print(s.round(3).to_string(index=False))
+    b = out["val_diff_ci"]
+    print(f"\nValidation, shrunk_practice - compound_median: {b['diff_laps']:+.2f} laps "
+          f"({b['level']:.0%} CI {b['lo']:+.2f} .. {b['hi']:+.2f}, {b['races']} races)")
+    print(f"\nMLflow experiment '{MLFLOW_EXPERIMENT}', batch {out['mlflow_batch']}")
+
+
+if __name__ == "__main__":
+    main()

@@ -6,7 +6,7 @@ Final project, TCDS27 Advanced Data Science — Daniel Goldberg & Lior Sarid.
 
 | Path | What |
 |---|---|
-| `Checkpoint_2Dec.ipynb` | **The 5-minute checkpoint (2.12):** project card, baseline ladder as MLflow runs, slice table with the finding, next hypothesis |
+| `Checkpoint_2Dec.ipynb` | **The 5-minute checkpoint (2.12), race × compound model:** why we moved from one lap to one wear rate per race and compound, EDA (target, reliability, practice vs race, normality), the ladder as MLflow runs scored three ways, the per-compound guardrails, SHAP. The earlier lap-level version is in the git history (commit `7bce368`) |
 | `EDA_Pipeline.ipynb` | Checkpoint: cleaning funnel, EDA, race-ordered split, baseline ladder and first validation MAE |
 | `F1_api.ipynb` | Downloads Grand Prix race data from the [OpenF1 API](https://openf1.org) (2023 through Qatar 2026, 29 Nov; the 2026 season is still in progress) and Pirelli C1–C6 compound grades ([ARIS](https://github.com/AnassNadeem/ARIS)) |
 | `data/raw/openf1/` | API response cache, one gzipped JSON per endpoint and race |
@@ -53,7 +53,8 @@ uv run python -m f1tyres.forecast # day-before weather forecasts (cached; only f
 uv run python -m f1tyres.practice # practice long-run wear (cached; first download ~20 min)
 uv run python -m f1tyres.clean   # raw parquet -> data/processed/model_laps.parquet (~10 s)
 uv run python -m f1tyres.validate # data checks on the raw and cleaned data (0 failures expected)
-uv run python -m f1tyres.train   # baseline ladder, validation MAE, logged to MLflow
+uv run python -m f1tyres.train   # lap-level baseline ladder, validation MAE, logged to MLflow
+uv run python -m f1tyres.race_compound  # race x compound ladder (CV, 2023->2024, validation), logged to MLflow
 uv run pytest                    # checks on cleaning, split and models
 ```
 
@@ -95,6 +96,9 @@ Or open `EDA_Pipeline.ipynb` and *Run All*. It does both steps and shows the res
 | `split.py` | Labels each race train / val / test / stress and builds time-ordered CV folds, so the model never trains on the future |
 | `features.py` | The preprocessing Pipeline (fill missing values, one-hot encode, scale, wear terms), fitted on training data only to avoid leakage |
 | `train.py` | The baseline models, scoring on validation, train-CV feature ablation, and MLflow logging. Run alone: `uv run python -m f1tyres.train` |
+| `stints.py` | Stint-level target: each stint's wear rate (Theil–Sen), scored in laps of tyre range (`tyre_range`, `range_mae`) |
+| `race_compound.py` | **The current target:** one wear rate per race and compound, pooled over the field with a free offset per stint; the practice field wear feature; the ladder (rule, grade rule, rule + practice shrunk by team count, ridge) scored by CV, 2023 → 2024 and validation. Run alone: `uv run python -m f1tyres.race_compound` |
+| `race_compound_eda.py` | Diagnostics for the checkpoint: where wear variance sits, normality per feature, SHAP for the ridge, the rejected practice filter, per-compound guardrails |
 | `errors.py` | Error analysis: slice validation errors by a column (e.g. tyre age) and compare models' MAE and bias |
 | `practice.py` | Practice long-run wear per driver and team, per compound, from the same weekend's FP1–FP3 (a pre-race input; the rows stay race laps) |
 | `forecast.py` | Third data source: the air temperature forecast the day before each race (Open-Meteo, GFS model), averaged over the race window |

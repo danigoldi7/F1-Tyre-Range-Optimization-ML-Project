@@ -1,0 +1,61 @@
+"""Checks on the race x compound target and its models."""
+
+import numpy as np
+import pandas as pd
+
+from f1tyres import config as C
+from f1tyres.race_compound import CompoundMedian, ShrunkPractice, field_slope, practice_field
+
+
+def _stints(slope, offsets, laps=12, noise=0.0, seed=0):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i, off in enumerate(offsets):
+        age = np.arange(1, laps + 1) + 3 * i          # stints start at different tyre ages
+        loss = off + slope * age + rng.normal(0, noise, laps)
+        rows += [{"race_id": "r", "driver": f"D{i}", "stint_number": 1, "tyre_age": a, C.TARGET: v}
+                 for a, v in zip(age, loss)]
+    return pd.DataFrame(rows)
+
+
+def test_field_slope_ignores_stint_offsets():
+    # Reference-lap noise shifts whole stints up or down; the shared slope must not move.
+    laps = _stints(0.06, offsets=[-2.0, 0.0, 1.5, 3.0])
+    assert abs(field_slope(laps) - 0.06) < 1e-6
+
+
+def test_field_slope_is_robust_to_a_wild_lap():
+    laps = _stints(0.05, offsets=[0, 1, -1], noise=0.05, seed=1)
+    laps.loc[laps.index[-1], C.TARGET] += 4.0          # one traffic lap, +4 s
+    assert abs(field_slope(laps) - 0.05) < 0.01
+
+
+def test_practice_field_counts_each_team_once():
+    raw = pd.DataFrame({"session_key": [1, 1, 1, 1], "compound": "SOFT",
+                        "team_name": ["A", "A", "B", "C"], "practice_team_wear": [0.1, 0.1, 0.2, 0.9]})
+    out = practice_field(raw).iloc[0]
+    assert out.practice_field_teams == 3 and out.practice_field_wear == 0.2
+
+
+def _table(n=30, seed=0):
+    rng = np.random.default_rng(seed)
+    comp = np.array(["SOFT", "MEDIUM", "HARD"])[np.arange(n) % 3]
+    base = pd.Series(comp).map({"SOFT": 0.08, "MEDIUM": 0.06, "HARD": 0.04}).to_numpy()
+    dev = rng.normal(0, 0.03, n)
+    return pd.DataFrame({"compound": comp, "practice_field_wear": base + dev + 0.06,
+                         "practice_field_teams": 10.0, "field_slope": base + 0.5 * dev})
+
+
+def test_shrunk_practice_falls_back_to_the_rule_without_practice():
+    t = _table()
+    m = ShrunkPractice(k=1).fit(t, t.field_slope)
+    no_practice = t.assign(practice_field_wear=np.nan, practice_field_teams=0.0)
+    rule = CompoundMedian().fit(t, t.field_slope).predict(t)
+    np.testing.assert_allclose(m.predict(no_practice), rule)
+
+
+def test_shrunk_practice_uses_practice_when_it_carries_signal():
+    t = _table()
+    rule_err = np.abs(CompoundMedian().fit(t, t.field_slope).predict(t) - t.field_slope).mean()
+    sp_err = np.abs(ShrunkPractice(k=1).fit(t, t.field_slope).predict(t) - t.field_slope).mean()
+    assert sp_err < 0.5 * rule_err
