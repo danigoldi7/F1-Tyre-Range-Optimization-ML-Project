@@ -28,13 +28,15 @@ class CompoundWearLine(BaseEstimator, RegressorMixin):
     the "each compound's mean wear" baseline from the proposal.
     """
 
-    def fit(self, X: pd.DataFrame, y):
+    def fit(self, X: pd.DataFrame, y, sample_weight=None):
         y = np.asarray(y)
+        w = np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, float)
         self.lines_ = {}
         for comp in X["compound"].unique():
             m = (X["compound"] == comp).to_numpy()
-            self.lines_[comp] = np.polyfit(X.loc[m, "tyre_age"], y[m], 1)
-        self.fallback_ = float(np.mean(y))
+            # polyfit weights the residuals, not their squares: sqrt gives weighted least squares
+            self.lines_[comp] = np.polyfit(X.loc[m, "tyre_age"], y[m], 1, w=np.sqrt(w[m]))
+        self.fallback_ = float(np.average(y, weights=w))
         return self
 
     def predict(self, X: pd.DataFrame):
@@ -54,13 +56,14 @@ class CompoundWearLineL1(CompoundWearLine):
     line is what made the least-squares rule too optimistic about old tyres.
     """
 
-    def fit(self, X: pd.DataFrame, y):
+    def fit(self, X: pd.DataFrame, y, sample_weight=None):
         y = np.asarray(y)
+        w = np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, float)
         self.lines_ = {}
         for comp in X["compound"].unique():
             m = (X["compound"] == comp).to_numpy()
             q = QuantileRegressor(quantile=0.5, alpha=0.0, solver="highs")
-            q.fit(X.loc[m, ["tyre_age"]].to_numpy(), y[m])
+            q.fit(X.loc[m, ["tyre_age"]].to_numpy(), y[m], sample_weight=w[m])
             self.lines_[comp] = np.array([q.coef_[0], q.intercept_])  # polyfit order
         self.fallback_ = float(np.median(y))
         return self

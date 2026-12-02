@@ -44,14 +44,15 @@ class MonotoneLGBM(BaseEstimator, RegressorMixin):
     def __init__(self, params: dict | None = None):
         self.params = params
 
-    def fit(self, X, y):
+    def fit(self, X, y, sample_weight=None):
         from lightgbm import LGBMRegressor
 
         self.prep_ = preprocessor(scale=False, wear_terms=False, drop=DROP).fit(X, y)
         names = list(self.prep_[-1].get_feature_names_out())
         mono = [1 if n == "tyre_age" else 0 for n in names]
         self.model_ = LGBMRegressor(random_state=C.SEED, verbose=-1, monotone_constraints=mono,
-                                    **(self.params or {})).fit(self.prep_.transform(X), y)
+                                    **(self.params or {})).fit(self.prep_.transform(X), y,
+                                                              sample_weight=sample_weight)
         return self
 
     def predict(self, X):
@@ -64,9 +65,12 @@ class RulePlusCorrection(BaseEstimator, RegressorMixin):
     def __init__(self, inner=None):
         self.inner = inner
 
-    def fit(self, X, y):
-        self.rule_ = CompoundWearLine().fit(X, y)
-        self.inner_ = clone(self.inner).fit(X, np.asarray(y) - self.rule_.predict(X))
+    def fit(self, X, y, sample_weight=None):
+        from f1tyres.walkforward import fit_weighted
+
+        self.rule_ = CompoundWearLine().fit(X, y, sample_weight=sample_weight)
+        self.inner_ = fit_weighted(clone(self.inner), X, np.asarray(y) - self.rule_.predict(X),
+                                   sample_weight)
         return self
 
     def predict(self, X):

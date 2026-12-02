@@ -165,3 +165,56 @@ def test_forecast_uses_the_race_window_only():
               VARIABLE: [float(h) for h in range(24)]}
     start = pd.Timestamp("2025-03-16T04:00:00+00:00")
     assert race_window_mean(hourly, start) == 4.5        # mean of 04:00 and 05:00
+
+
+def test_walk_forward_trains_on_every_earlier_race_and_never_the_future():
+    from f1tyres.walkforward import walk_forward_folds
+    df = _races()
+    s = assign_split(df)
+    folds = list(walk_forward_folds(df, split="val"))
+    val_races = df[s == "val"].race_id
+    assert [df.race_id.iloc[va].unique().item() for _, va in folds] == sorted(val_races)
+    dates = df.race_date.to_numpy()
+    for tr, va in folds:
+        assert dates[tr].max() < dates[va].min()                 # never the future
+        assert set(s.iloc[tr]) <= {"train", "val"}               # never test or stress
+        assert len(tr) == (dates < dates[va].min()).sum()        # every earlier race
+    last_tr, _ = folds[-1]
+    assert (s.iloc[last_tr] == "val").sum() == len(val_races) - 1  # learns the new season
+
+
+def test_recency_weights_halve_every_halflife_races():
+    from f1tyres.walkforward import recency_weights
+    dates = pd.Series(pd.to_datetime(["2024-03-01", "2024-03-08", "2024-03-15", "2024-03-15"]))
+    assert list(recency_weights(dates, halflife=1)) == [0.25, 0.5, 1.0, 1.0]  # latest race = 1
+    assert list(recency_weights(dates, halflife=None)) == [1.0] * 4
+
+
+@pytest.mark.parametrize("rule", [CompoundWearLine, CompoundWearLineL1])
+def test_wear_lines_follow_the_heavily_weighted_laps(rule):
+    old, new = _toy(seed=1), _toy(seed=2)
+    new[C.TARGET] *= 2                                   # the new season wears twice as fast
+    df = pd.concat([old, new], ignore_index=True)
+    w = np.r_[np.full(len(old), 1e-3), np.ones(len(new))]
+    m = rule().fit(df[C.FEATURES], df[C.TARGET], sample_weight=w)
+    assert m.lines_["SOFT"][0] == pytest.approx(0.20, abs=0.02)
+
+
+def test_every_candidate_accepts_sample_weights():
+    from f1tyres.walkforward import candidates, fit_weighted
+    df = _toy()
+    w = np.linspace(0.1, 1, len(df))
+    for name, model in candidates().items():
+        pred = fit_weighted(model, df[C.FEATURES], df[C.TARGET], w).predict(df[C.FEATURES])
+        assert np.isfinite(pred).all(), name
+
+
+def test_recency_study_reports_the_cv_chosen_halflife():
+    from f1tyres.walkforward import recency_study
+    races = _races(n_per_year=12, years=(2023, 2024, 2025))  # 24 train races, val = 2025 1-12
+    df = _toy(n=len(races) * 30).assign(**races.loc[np.repeat(races.index, 30)].reset_index(drop=True))
+    out = recency_study(df, {"rule": CompoundWearLine()}, halflives=(None, 6))
+    row = out.iloc[0]
+    assert row.cv_weighted == min(row["cv_hl_None"], row["cv_hl_6"])
+    assert row.halflife in ("none", "6")                        # a label, never NaN or 6.0
+    assert row.walk_weighted == row[f"walk_hl_{'None' if row.halflife == 'none' else 6}"]
