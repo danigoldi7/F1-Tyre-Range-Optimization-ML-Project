@@ -156,3 +156,14 @@ def compound_guardrails(table: pd.DataFrame, k: float) -> pd.DataFrame:
     out = pd.DataFrame(rows)
     out["practice_better"] = out.practice_mae < out.rule_mae
     return out.set_index(["evaluation", "compound"])
+
+
+def practice_shift(table: pd.DataFrame) -> pd.DataFrame:
+    """Median practice wear, race wear and practice teams per season and compound (train + val)."""
+    parts = split_frames(table)
+    seen = pd.concat([parts["train"], parts["val"]])
+    g = seen.groupby(["year", "compound"])
+    out = pd.concat({"practice wear": g.practice_field_wear.median().unstack(),
+                     "race wear": g[R.TARGET].median().unstack(),
+                     "practice teams": g.practice_field_teams.median().unstack()}, axis=1)
+    return out.reindex(columns=[(a, c) for a in ["practice wear", "race wear", "practice teams"] for c in C.SLICKS])

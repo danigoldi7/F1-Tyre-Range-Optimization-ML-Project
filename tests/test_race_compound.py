@@ -59,3 +59,14 @@ def test_shrunk_practice_uses_practice_when_it_carries_signal():
     rule_err = np.abs(CompoundMedian().fit(t, t.field_slope).predict(t) - t.field_slope).mean()
     sp_err = np.abs(ShrunkPractice(k=1).fit(t, t.field_slope).predict(t) - t.field_slope).mean()
     assert sp_err < 0.5 * rule_err
+
+
+def test_range_cap_holds_even_for_extreme_practice():
+    from f1tyres.stints import tyre_range
+
+    t = _table(seed=2)
+    m = ShrunkPractice(k=1, fit_on="range", cap_q=0.9).fit(t, t.field_slope)
+    wild = t.assign(practice_field_wear=-1.0, practice_field_teams=1.0)   # "no wear at all"
+    pred = pd.Series(tyre_range(m.predict(wild)), index=t.index)
+    cap = pd.Series(tyre_range(t.field_slope)).groupby(t.compound).quantile(0.9)
+    assert (pred <= t.compound.map(cap) + 1e-6).all()

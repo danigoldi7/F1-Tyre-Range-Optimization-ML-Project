@@ -32,7 +32,7 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from f1tyres import config as C
 from f1tyres.split import race_ordered_folds, split_frames
-from f1tyres.stints import MIN_AGE_SPAN, STINT_KEY, range_mae, tyre_range
+from f1tyres.stints import MIN_AGE_SPAN, PIT_LOSS_S, STINT_KEY, range_mae, tyre_range
 
 KEY = ["race_id", "compound"]
 TARGET = "field_slope"
@@ -171,15 +171,34 @@ class ShrunkPractice(BaseEstimator, RegressorMixin):
     than one run by many: k = 0 counts them all the same, a large k makes the weight
     proportional to the number of teams. (The no-practice fallback is the rule itself.)
     ``k`` is chosen by train-CV (``pick_k``).
+
+    Two options, both off by default (the checkpoint's first version):
+
+    fit_on="range" (C) b minimises range MAE on train, the metric, instead of least squares on
+                  the slope. Range = sqrt(40 / slope) blows up near zero, so a least-squares b
+                  can push a low-wear race to the 60-lap cap at almost no cost in slope units.
+    cap_q         (B) the predicted range may not exceed the compound's cap_q quantile of true
+                  train ranges (a floor on the predicted slope). Guards the costly side: a
+                  range predicted too long means pitting too late.
     """
 
-    def __init__(self, k: float = 1.0):
+    B_GRID = np.linspace(0.0, 1.0, 201)   # search for b when fit_on="range" (s/lap per s/lap)
+
+    def __init__(self, k: float = 1.0, fit_on: str = "ls", cap_q: float | None = None):
         self.k = k
+        self.fit_on = fit_on
+        self.cap_q = cap_q
 
     def _deviation(self, X: pd.DataFrame) -> pd.Series:
         d = (X.practice_field_wear - X.compound.map(self.practice_median_)).clip(*self.dev_limits_)
         teams = X.practice_field_teams.fillna(0)
         return d.fillna(0.0) * teams / (teams + self.k)
+
+    def _predict(self, X: pd.DataFrame, coef: float) -> pd.Series:
+        p = X.compound.map(self.median_) + coef * self._deviation(X)
+        lo = X.compound.map({c: v[0] for c, v in self.limits_.items()})
+        hi = X.compound.map({c: v[1] for c, v in self.limits_.items()})
+        return p.clip(lo, hi)
 
     def fit(self, X: pd.DataFrame, y):
         y = pd.Series(np.asarray(y, float), index=X.index)
@@ -187,16 +206,28 @@ class ShrunkPractice(BaseEstimator, RegressorMixin):
         self.practice_median_ = X.groupby("compound").practice_field_wear.median().to_dict()
         raw = (X.practice_field_wear - X.compound.map(self.practice_median_)).dropna()
         self.dev_limits_ = tuple(raw.quantile([0.05, 0.95]))
+        # Slope limits per compound: 5-95% of train; with cap_q, the slope floor is raised to
+        # the slope whose range is the compound's cap_q quantile of true ranges.
+        limits = {}
+        for c, g in y.groupby(X.compound):
+            lo, hi = g.quantile([0.05, 0.95])
+            if self.cap_q is not None:
+                cap = np.quantile(tyre_range(g), self.cap_q)
+                lo = max(lo, 2 * PIT_LOSS_S / cap**2)
+            limits[c] = (lo, hi)
+        self.limits_ = limits
         d, resid = self._deviation(X), y - X.compound.map(self.median_)
-        self.coef_ = float((d * resid).sum() / (d * d).sum()) if (d != 0).any() else 0.0
-        self.limits_ = {c: tuple(g.quantile([0.05, 0.95])) for c, g in y.groupby(X.compound)}
+        if not (d != 0).any():
+            self.coef_ = 0.0
+        elif self.fit_on == "range":
+            scores = [range_mae(y, self._predict(X, b)) for b in self.B_GRID]
+            self.coef_ = float(self.B_GRID[int(np.argmin(scores))])
+        else:
+            self.coef_ = float((d * resid).sum() / (d * d).sum())
         return self
 
     def predict(self, X: pd.DataFrame):
-        p = X.compound.map(self.median_) + self.coef_ * self._deviation(X)
-        lo = X.compound.map({c: v[0] for c, v in self.limits_.items()})
-        hi = X.compound.map({c: v[1] for c, v in self.limits_.items()})
-        return p.clip(lo, hi).to_numpy(float)
+        return self._predict(X, self.coef_).to_numpy(float)
 
 
 K_GRID = (0, 1, 3, 6, 12, 1e9)
@@ -206,6 +237,54 @@ def pick_k(train: pd.DataFrame, grid=K_GRID) -> tuple[float, dict]:
     """The practice shrinkage with the lowest train-CV range MAE (never looks at validation)."""
     scores = {k: cv_range_mae(ShrunkPractice(k), train) for k in grid}
     return min(scores, key=scores.get), scores
+
+
+FIX_GRID = {"fit_on": ("ls", "range"), "cap_q": (None, 0.75, 0.9)}
+
+
+def pick_fix(train: pd.DataFrame, k_grid=K_GRID) -> tuple[dict, pd.DataFrame]:
+    """k, fit_on and cap_q of the practice model with the lowest train-CV range MAE."""
+    rows = [{"k": k, "fit_on": f, "cap_q": q, "cv_range_mae_laps": cv_range_mae(ShrunkPractice(k, f, q), train)}
+            for k in k_grid for f in FIX_GRID["fit_on"] for q in FIX_GRID["cap_q"]]
+    grid = pd.DataFrame(rows).sort_values("cv_range_mae_laps").reset_index(drop=True)
+    best = grid.iloc[0]
+    return {"k": float(best.k), "fit_on": best.fit_on, "cap_q": None if pd.isna(best.cap_q) else float(best.cap_q)}, grid
+
+
+def walk_forward(table: pd.DataFrame, models: dict, start_year: int = 2024) -> pd.DataFrame:
+    """Refit before every race from ``start_year`` to validation's end, on all earlier races.
+
+    As the strategist would: the night before race r, every earlier race is known. The test
+    races (2025 rounds 13-24) and 2026 are never used, as fit or as score.
+    """
+    split = split_frames(table)
+    seen = pd.concat([split["train"], split["val"]]).sort_values("race_date")
+    order = seen.groupby("race_id").race_date.first().sort_values()
+    targets = [r for r in order.index if seen.loc[seen.race_id == r, "year"].iloc[0] >= start_year]
+    out = []
+    for race in targets:
+        before = seen[seen.race_date < order[race]]
+        now = seen[seen.race_id == race]
+        row = now[["race_id", "year", "compound", "n_stints", TARGET]].assign(true_range=tyre_range(now[TARGET]))
+        for name, model in models.items():
+            p = clone(model).fit(before, before[TARGET]).predict(now)
+            row[f"{name}|slope"], row[f"{name}|range"] = p, tyre_range(p)
+        out.append(row)
+    return pd.concat(out, ignore_index=True)
+
+
+def walk_forward_summary(wf: pd.DataFrame, models: list[str], base: str = "compound_median") -> pd.DataFrame:
+    """Range MAE, bias and skill vs ``base`` per model: overall, per season and per compound."""
+    rows = []
+    groups = [("all", wf)] + [(f"{y}", g) for y, g in wf.groupby("year")] + \
+             [(c, wf[wf.compound == c]) for c in C.SLICKS]
+    for label, g in groups:
+        base_mae = (g[f"{base}|range"] - g.true_range).abs().mean()
+        for m in models:
+            e = g[f"{m}|range"] - g.true_range
+            rows.append({"slice": label, "model": m, "rows": len(g), "range_mae_laps": e.abs().mean(),
+                         "range_bias_laps": e.mean(), "skill": 1 - e.abs().mean() / base_mae})
+    return pd.DataFrame(rows)
 
 
 def ridge_all() -> Pipeline:
