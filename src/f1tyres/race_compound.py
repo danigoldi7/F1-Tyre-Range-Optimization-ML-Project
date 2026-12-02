@@ -466,6 +466,57 @@ def _log(summary: pd.DataFrame) -> str:
     return batch
 
 
+def log_walk_forward(wf: pd.DataFrame, models: list[str], practice: dict,
+                     base: str = "compound_median") -> str:
+    """Log the walk-forward as one MLflow run per model, in the ``race-compound`` experiment.
+
+    Metrics: range MAE and bias overall, per season and per compound, and for every model but
+    ``base`` the difference against it with its 90% CI (paired bootstrap over races).
+    """
+    import os
+    import uuid
+
+    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+    import mlflow
+
+    from f1tyres.train import MLFLOW_URI
+
+    mlflow.set_tracking_uri(MLFLOW_URI)
+    mlflow.set_experiment(MLFLOW_EXPERIMENT)
+    summary = walk_forward_summary(wf, models, base)
+    batch = uuid.uuid4().hex[:8]
+    for m in models:
+        rows = summary[summary.model == m].set_index("slice")
+        with mlflow.start_run(run_name=f"walkforward_{m}"):
+            mlflow.set_tags({"batch": batch, "evaluation": "walk-forward"})
+            mlflow.log_params({"model": m, "seed": C.SEED, "rows": int(rows.loc["all", "rows"]),
+                               "races": int(wf.race_id.nunique()), "practice_k": practice["k"],
+                               "practice_reference": practice["reference"] or "fixed train median"})
+            metrics = {}
+            for sl, r in rows.iterrows():
+                metrics[f"wf_range_mae_{sl}"] = r.range_mae_laps
+                metrics[f"wf_range_bias_{sl}"] = r.range_bias_laps
+            if m != base:
+                b = paired_bootstrap(wf, m, base)
+                metrics.update({"wf_diff_vs_rule": b["diff_laps"], "wf_diff_ci_lo": b["lo"],
+                                "wf_diff_ci_hi": b["hi"]})
+            mlflow.log_metrics(metrics)
+    return batch
+
+
+def logged_runs(batch: str) -> pd.DataFrame:
+    """Read back the MLflow runs of one batch (what ``mlflow ui`` shows), one row per run."""
+    import mlflow
+
+    from f1tyres.train import MLFLOW_URI
+
+    mlflow.set_tracking_uri(MLFLOW_URI)
+    runs = mlflow.search_runs(experiment_names=[MLFLOW_EXPERIMENT], filter_string=f"tags.batch = '{batch}'")
+    keep = ["tags.mlflow.runName"] + sorted(c for c in runs if c.startswith("metrics.")) + ["run_id"]
+    out = runs[keep].rename(columns=lambda c: c.split(".", 1)[-1] if c != "tags.mlflow.runName" else "run")
+    return out.dropna(axis=1, how="all").set_index("run").sort_index()
+
+
 def main() -> None:
     laps = pd.read_parquet(C.MODEL_TABLE)
     out = run(laps)
