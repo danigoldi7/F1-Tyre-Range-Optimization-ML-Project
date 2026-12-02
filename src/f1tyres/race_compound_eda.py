@@ -4,8 +4,7 @@
                                 loss_s is the stint's reference offset
     normality_table(train)      Shapiro-Wilk, skew and tails per feature (and the target)
     shap_ridge(train, val)      mean |SHAP| per feature for the all-feature ridge
-    practice_gating(table, k)   the rejected "negative practice = missing" filter, scored
-                                by CV, season-crossing and validation
+    tried_table(table, practice)  every practice idea we tried, scored the same four ways
     compound_guardrails(table, k)  range MAE and bias per compound, rule vs practice model
 """
 
@@ -92,33 +91,7 @@ def shap_ridge(train: pd.DataFrame, val: pd.DataFrame) -> tuple[pd.DataFrame, pd
     return summary, sv_train[summary.index], raw
 
 
-def practice_gating(table: pd.DataFrame, k: float) -> pd.DataFrame:
-    """Score the shrunk-practice model with and without 'negative practice wear = missing'."""
-    def gate(d: pd.DataFrame, on: bool) -> pd.DataFrame:
-        d = d.copy()
-        if on:
-            bad = d.practice_field_wear < 0
-            d.loc[bad, "practice_field_wear"], d.loc[bad, "practice_field_teams"] = np.nan, 0
-        return d
-
-    rows = []
-    for on in (False, True):
-        parts = split_frames(gate(table, on))
-        train, val = parts["train"], parts["val"]
-        for name, model in [("rule", R.CompoundMedian()), ("shrunk_practice", R.ShrunkPractice(k))]:
-            if name == "rule" and on:
-                continue
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                rows.append({"model": name, "negative practice -> missing": on,
-                             "CV inside 2023-24": R.cv_range_mae(model, train),
-                             "2023 -> 2024": R.season_cross_range_mae(model, train),
-                             "validation 2025": range_mae(val[R.TARGET],
-                                                          model.fit(train, train[R.TARGET]).predict(val))})
-    return pd.DataFrame(rows)
-
-
-def compound_guardrails(table: pd.DataFrame, k: float) -> pd.DataFrame:
+def compound_guardrails(table: pd.DataFrame, practice: dict) -> pd.DataFrame:
     """Range MAE and bias per compound, rule vs practice model, in all three evaluations.
 
     bias = predicted range - true range: > 0 means the range is predicted too long, so the
@@ -147,7 +120,7 @@ def compound_guardrails(table: pd.DataFrame, k: float) -> pd.DataFrame:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for setup, run in setups.items():
-            rule, prac = run(R.CompoundMedian()), run(R.ShrunkPractice(k))
+            rule, prac = run(R.CompoundMedian()), run(R.ShrunkPractice(**practice))
             for comp in C.SLICKS:
                 r, p = rule[rule.compound == comp].err, prac[prac.compound == comp].err
                 rows.append({"evaluation": setup, "compound": comp, "rows": len(r),
@@ -167,3 +140,39 @@ def practice_shift(table: pd.DataFrame) -> pd.DataFrame:
                      "race wear": g[R.TARGET].median().unstack(),
                      "practice teams": g.practice_field_teams.median().unstack()}, axis=1)
     return out.reindex(columns=[(a, c) for a in ["practice wear", "race wear", "practice teams"] for c in C.SLICKS])
+
+
+def tried_table(table: pd.DataFrame, practice: dict) -> pd.DataFrame:
+    """Every version of the practice model we tried, scored the same four ways.
+
+    CV inside 2023-24, 2023 -> 2024, validation 2025 r1-12, and the walk-forward over 2024 and
+    2025 r1-12 (refit before every race). ``practice`` is the chosen model's k and reference.
+    """
+    def no_negative(d: pd.DataFrame) -> pd.DataFrame:
+        d = d.copy()
+        bad = d.practice_field_wear < 0
+        d.loc[bad, "practice_field_wear"], d.loc[bad, "practice_field_teams"] = np.nan, 0
+        return d
+
+    versions = [
+        ("rule (compound median)", "the baseline", R.CompoundMedian(), table),
+        ("practice vs last 6 races (chosen)", "the model", R.ShrunkPractice(**practice), table),
+        ("practice vs fixed 2023-24 median", "first version", R.ShrunkPractice(practice["k"]), table),
+        ("+ negative practice = missing", "drop wild practice runs", R.ShrunkPractice(**practice),
+         no_negative(table)),
+        ("+ b fitted on range MAE", "fix C", R.ShrunkPractice(**practice, fit_on="range"), table),
+        ("+ range capped at 75% quantile", "fix B", R.ShrunkPractice(**practice, cap_q=0.75), table),
+    ]
+    rows = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for name, why, model, data in versions:
+            parts = split_frames(data)
+            train, val = parts["train"], parts["val"]
+            wf = R.walk_forward(data, {"m": model})
+            rows.append({"version": name, "what": why,
+                         "CV inside 2023-24": R.cv_range_mae(model, train),
+                         "2023 -> 2024": R.season_cross_range_mae(model, train),
+                         "validation 2025": range_mae(val[R.TARGET], model.fit(train, train[R.TARGET]).predict(val)),
+                         "walk-forward (73 rows)": float((wf["m|range"] - wf.true_range).abs().mean())})
+    return pd.DataFrame(rows).set_index("version")

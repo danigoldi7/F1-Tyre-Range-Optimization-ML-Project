@@ -6,7 +6,7 @@ Final project, TCDS27 Advanced Data Science — Daniel Goldberg & Lior Sarid.
 
 | Path | What |
 |---|---|
-| `Checkpoint_2Dec.ipynb` | **The 5-minute checkpoint (2.12), race × compound model:** why we moved from one lap to one wear rate per race and compound, EDA (target, reliability, practice vs race, normality), the ladder as MLflow runs scored three ways, the per-compound guardrails, SHAP. The earlier lap-level version is in the git history (commit `7bce368`) |
+| `Checkpoint_2Dec.ipynb` | **The 5-minute checkpoint (2.12), race × compound model:** why we moved from one lap to one wear rate per race and compound, EDA (target, reliability, practice vs race, normality, the practice shift between seasons), the model (the compound's median + this weekend's practice against the last 6 races) and the ladder as MLflow runs scored three ways, the per-compound guardrails, SHAP, a walk-forward over 2024 and 2025 rounds 1–12, and what we tried and dropped. The earlier lap-level version is in the git history (commit `7bce368`) |
 | `EDA_Pipeline.ipynb` | Checkpoint: cleaning funnel, EDA, race-ordered split, baseline ladder and first validation MAE |
 | `F1_api.ipynb` | Downloads Grand Prix race data from the [OpenF1 API](https://openf1.org) (2023 through Qatar 2026, 29 Nov; the 2026 season is still in progress) and Pirelli C1–C6 compound grades ([ARIS](https://github.com/AnassNadeem/ARIS)) |
 | `data/raw/openf1/` | API response cache, one gzipped JSON per endpoint and race |

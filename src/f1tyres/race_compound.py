@@ -293,7 +293,7 @@ def pick_fix(train: pd.DataFrame, k_grid=K_GRID) -> tuple[dict, pd.DataFrame]:
 REFERENCES = (None, *(f"practice_ref_w{n}" for n in REF_WINDOWS), "practice_ref_season")
 
 
-def pick_reference(train: pd.DataFrame, k_grid=(1, 3)) -> tuple[dict, pd.DataFrame]:
+def pick_reference(train: pd.DataFrame, k_grid=K_GRID) -> tuple[dict, pd.DataFrame]:
     """The practice reference (and k) with the lowest train-CV range MAE; least-squares b, no cap."""
     rows = [{"reference": ref or "fixed train median", "k": k,
              "cv_range_mae_laps": cv_range_mae(ShrunkPractice(k, reference=ref), train),
@@ -346,11 +346,12 @@ def ridge_all() -> Pipeline:
                      ("model", RidgeCV(alphas=np.logspace(-2, 3, 11)))])
 
 
-def ladder(k: float) -> dict:
+def ladder(practice: dict) -> dict:
+    """The rungs; ``practice`` holds the practice model's k and reference (from pick_reference)."""
     return {
         "compound_median": CompoundMedian("compound"),
         "grade_median": CompoundMedian("c_grade"),
-        "shrunk_practice": ShrunkPractice(k),
+        "shrunk_practice": ShrunkPractice(**practice),
         "ridge_all": ridge_all(),
     }
 
@@ -416,11 +417,13 @@ def run(laps: pd.DataFrame, practice: pd.DataFrame | None = None, log_mlflow: bo
     table = build_table(laps, practice)
     parts = split_frames(table)
     train, val = parts["train"], parts["val"]
-    k, k_cv = pick_k(train)
-    summary, preds = evaluate(ladder(k), train, val)
-    summary.attrs.update(n_train=len(train), n_val=len(val), k=k)
+    practice_params, practice_cv = pick_reference(train)
+    summary, preds = evaluate(ladder(practice_params), train, val)
+    summary.attrs.update(n_train=len(train), n_val=len(val), k=practice_params["k"],
+                         reference=practice_params["reference"] or "fixed train median")
     seen = pd.concat([train, val])
-    out = {"table": table, "summary": summary, "preds": preds, "k": k, "k_cv": k_cv,
+    out = {"table": table, "summary": summary, "preds": preds, "practice": practice_params,
+           "practice_cv": practice_cv,
            "val_diff_ci": paired_bootstrap(preds, "shrunk_practice", "compound_median"),
            "split_half": split_half(laps, seen), "practice_signal": practice_signal(seen),
            "practice_signal_train": practice_signal(train), "practice_signal_val": practice_signal(val)}
@@ -449,6 +452,7 @@ def _log(summary: pd.DataFrame) -> str:
             mlflow.set_tag("batch", batch)
             mlflow.log_params({"model": row.model, "seed": C.SEED, "min_stints": MIN_STINTS,
                                "practice_k": summary.attrs["k"],
+                               "practice_reference": summary.attrs["reference"],
                                "n_train": summary.attrs["n_train"], "n_val": summary.attrs["n_val"]})
             mlflow.log_metrics({"val_range_mae_laps": row.range_mae_laps,
                                 "val_range_bias_laps": row.range_bias_laps,
@@ -475,8 +479,8 @@ def main() -> None:
     for name in ["practice_signal_train", "practice_signal_val"]:
         print(f"\nPractice vs race wear, {name.rsplit('_', 1)[1]}:")
         print(out[name].round(2).to_string())
-    print(f"\nPractice shrinkage k chosen by train-CV: {out['k']:g} teams "
-          f"(CV range MAE: {', '.join(f'{k:g}: {v:.2f}' for k, v in out['k_cv'].items())})")
+    print(f"\nPractice model chosen by train-CV: {out['practice']}")
+    print(out["practice_cv"].head(5).round(2).to_string(index=False))
     print(s.round(3).to_string(index=False))
     b = out["val_diff_ci"]
     print(f"\nValidation, shrunk_practice - compound_median: {b['diff_laps']:+.2f} laps "
