@@ -393,3 +393,67 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# --- Recalibration (after the 2026 test; checked on 2023-25 only) ------------------------
+
+CALIBRATIONS = ("none", "sigmoid", "isotonic")
+
+
+def fit_calibrator(p, y, method: str):
+    """A map from raw to calibrated probabilities, fitted on (p, y)."""
+    p, y = np.asarray(p, float), np.asarray(y, int)
+    if method == "none":
+        return lambda q: np.asarray(q, float)
+    if method == "isotonic":
+        from sklearn.isotonic import IsotonicRegression
+
+        iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(p, y)
+        return lambda q: iso.predict(np.asarray(q, float))
+    if method == "sigmoid":
+        logit = lambda q: np.log(np.clip(q, 1e-6, 1 - 1e-6) / (1 - np.clip(q, 1e-6, 1 - 1e-6)))
+        lr = LogisticRegression(C=1e6).fit(logit(p)[:, None], y)
+        return lambda q: lr.predict_proba(logit(np.asarray(q, float))[:, None])[:, 1]
+    raise ValueError(method)
+
+
+def calibration_study(cv_oof: pd.DataFrame, folds: list[np.ndarray]) -> pd.DataFrame:
+    """Cross-calibration inside 2023-24: for each CV fold, fit the map on the other folds'
+    out-of-fold predictions and score it on this fold. Brier and log loss per method."""
+    rows = []
+    for method in CALIBRATIONS:
+        cal = np.empty(len(cv_oof))
+        for k, idx in enumerate(folds):
+            rest = np.concatenate([f for j, f in enumerate(folds) if j != k])
+            f = fit_calibrator(cv_oof.p.to_numpy()[rest], cv_oof[TARGET].to_numpy()[rest], method)
+            cal[idx] = f(cv_oof.p.to_numpy()[idx])
+        y = cv_oof[TARGET].to_numpy()
+        rows.append({"method": method, **scores(y, cal)})
+    return pd.DataFrame(rows).set_index("method")
+
+
+def recalibrate(out: dict) -> dict:
+    """Choose the calibration by cross-calibration on the chosen model's CV predictions, fit it
+    on all of them, and read the result on validation 2025."""
+    chosen = out["chosen"]
+    o = out["oof"][chosen]
+    cv = o[o.setup == "cv"].reset_index(drop=True)
+    # the out-of-fold rows come fold by fold, in race order: rebuild the fold blocks by race
+    race_fold = {}
+    train = split(out["table"])["train"]
+    for k, (_, va) in enumerate(race_ordered_folds(train)):
+        for r in train.iloc[va].race_id.unique():
+            race_fold[r] = k
+    folds = [np.flatnonzero(cv.race_id.map(race_fold).to_numpy() == k) for k in sorted(set(race_fold.values()))]
+    study = calibration_study(cv, folds)
+    method = study.brier.idxmin()
+    f = fit_calibrator(cv.p, cv[TARGET], method)
+    vp = out["val_pred"]
+    raw_p, cal_p = vp[chosen].to_numpy(), f(vp[chosen].to_numpy())
+    val = pd.DataFrame({"raw": scores(vp[TARGET], raw_p), method: scores(vp[TARGET], cal_p)}).T
+    thr = alert_threshold(cv[TARGET], f(cv.p.to_numpy()))
+    val.loc[method, ["alert_recall", "alert_precision"]] = list(alerts(vp[TARGET], cal_p, thr).values())
+    val.loc["raw", ["alert_recall", "alert_precision"]] = list(
+        alerts(vp[TARGET], raw_p, out["summary"].loc[chosen, "alert_threshold"]).values())
+    return {"study": study, "method": method, "calibrator": f, "val": val, "val_raw": raw_p, "val_cal": cal_p,
+            "threshold": thr}

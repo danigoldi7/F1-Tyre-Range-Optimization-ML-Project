@@ -52,3 +52,17 @@ def test_tyre_life_rule_learns_higher_risk_on_old_tyres():
     y = (X.tyre_age >= 15).astype(int)
     p = TyreLifeRule(m=1).fit(X, y).predict_proba(pd.DataFrame({"compound": ["SOFT", "SOFT"], "tyre_age": [3, 18]}))[:, 1]
     assert p[1] > 0.8 and p[0] < 0.2
+
+
+def test_isotonic_calibration_fixes_overconfidence_and_keeps_the_order():
+    import numpy as np
+
+    from f1tyres.pitpredict import fit_calibrator
+
+    rng = np.random.default_rng(0)
+    true = rng.uniform(0, 0.4, 5000)
+    y = (rng.uniform(size=5000) < true).astype(int)
+    raw = np.clip(true * 1.6, 0, 1)                          # over-confident
+    cal = fit_calibrator(raw, y, "isotonic")(raw)
+    assert abs(cal.mean() - y.mean()) < 0.01
+    assert np.all(np.diff(cal[np.argsort(raw)]) >= -1e-12)   # monotone: the ranking is kept
