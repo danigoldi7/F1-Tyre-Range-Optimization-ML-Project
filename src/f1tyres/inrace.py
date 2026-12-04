@@ -156,6 +156,16 @@ class ShrunkObserved(BaseEstimator, RegressorMixin):
         return rule + w * (X.obs_slope.fillna(0).to_numpy(float) - rule) * (n > 0)
 
 
+class ShrunkObservedGated(ShrunkObserved):
+    """The secondary model named in docs/inrace_test_plan.md before 2026 was opened: an early
+    reading of the field's wear <= 0 is treated as not measured yet (tyre saving or a track
+    getting faster, not durable tyres), so the prediction falls back to the rule."""
+
+    def predict(self, X):
+        gated = X.assign(obs_slope=X.obs_slope.where(X.obs_slope > 0))
+        return super().predict(gated)
+
+
 def _pipe(model) -> Pipeline:
     return Pipeline([("prep", R._prep(NUMERIC, CATEGORICAL)), ("model", model)])
 
@@ -340,6 +350,51 @@ def run(laps: pd.DataFrame, log_mlflow: bool = True) -> dict:
     if log_mlflow:
         out["mlflow_batch"] = _log(out)
     return out
+
+
+# --- The 2026 test (docs/inrace_test_plan.md) -------------------------------------------
+
+FROZEN_K = 25           # shrunk_observed's k, chosen by CV inside 2023-24 (InRace_Strategy.ipynb)
+
+
+def test_models() -> dict:
+    return {"rule": R.CompoundMedian(), "shrunk_observed": ShrunkObserved(FROZEN_K),
+            "shrunk_observed_gated": ShrunkObservedGated(FROZEN_K)}
+
+
+def open_test(laps: pd.DataFrame, n_boot: int = 5000) -> dict:
+    """Open 2026 once: walk-forward over every 2026 race, the frozen models vs the rule."""
+    table = build_table(laps, years=(2023, 2024, 2025, TEST_YEAR))
+    models = test_models()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wf = walk_forward(table, models, years=(TEST_YEAR,))
+    reg = replan_regret(wf, list(models))
+    rng = np.random.default_rng(C.SEED)
+    rows = []
+    for frac, g in wf.groupby("frac"):
+        races = g.race_id.unique()
+        draws = rng.integers(0, len(races), (n_boot, len(races)))
+        for m in models:
+            err = (g[f"{m}|range"] - g.true_range).abs()
+            row = {"frac": frac, "model": m, "rows": len(g), "races": len(races),
+                   "range_mae_laps": err.mean(), "range_bias_laps": (g[f"{m}|range"] - g.true_range).mean()}
+            r = reg[(reg.frac == frac) & (reg.model == m)].set_index("race_id").regret_s
+            row["regret_s"] = r.mean()
+            if m != "rule":
+                d = (err - (g["rule|range"] - g.true_range).abs()).groupby(g.race_id).agg(["sum", "size"]).loc[races]
+                boot = d["sum"].to_numpy()[draws].sum(1) / d["size"].to_numpy()[draws].sum(1)
+                row.update({"vs_rule_laps": d["sum"].sum() / d["size"].sum(),
+                            "ci_lo": np.quantile(boot, 0.05), "ci_hi": np.quantile(boot, 0.95)})
+                rr = reg[(reg.frac == frac)].pivot(index="race_id", columns="model", values="regret_s").loc[races]
+                dd = (rr[m] - rr["rule"]).to_numpy()
+                bb = dd[draws].mean(1)
+                row.update({"vs_rule_s": dd.mean(), "s_ci_lo": np.quantile(bb, 0.05), "s_ci_hi": np.quantile(bb, 0.95)})
+            rows.append(row)
+    per_comp = pd.DataFrame({m: (wf[f"{m}|range"] - wf.true_range).abs().groupby(wf.compound).mean()
+                             for m in models})
+    return {"table": table[table.year == TEST_YEAR], "wf": wf, "regret": reg,
+            "summary": pd.DataFrame(rows).set_index(["frac", "model"]), "per_compound": per_comp}
 
 
 MLFLOW_EXPERIMENT = "in-race"

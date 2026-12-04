@@ -57,3 +57,11 @@ def test_shrunk_observed_moves_toward_what_was_seen():
     p = m.predict(X)
     assert p[2] == 0.04 and p[3] == 0.04                        # nothing seen: the rule
     assert 0.04 < p[0] < p[1] < 0.10                            # more laps seen: closer to them
+
+
+def test_gated_model_ignores_zero_or_negative_early_readings():
+    from f1tyres.inrace import ShrunkObservedGated
+
+    X = pd.DataFrame({"compound": ["HARD"] * 3, "obs_slope": [-0.03, 0.0, 0.10], "obs_laps": [100, 100, 100]})
+    p = ShrunkObservedGated(k=25).fit(X, pd.Series([0.04] * 3)).predict(X)
+    assert p[0] == 0.04 and p[1] == 0.04 and p[2] > 0.04
