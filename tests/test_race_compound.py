@@ -93,3 +93,23 @@ def test_choose_skips_models_that_fail_the_guardrail():
     guard = pd.DataFrame({"passes_guardrail": [False, False, True]},
                          index=["grade_median", "fast_but_bad_on_soft", "safe"])
     assert choose(summary, guard) == "safe"
+
+
+def test_team_adjustment_equals_baseline_without_team_practice():
+    from f1tyres.race_team import RaceBaseline, TeamAdjusted
+
+    rng = np.random.default_rng(3)
+    rows = []
+    for r in range(30):
+        for comp, base in [("SOFT", 0.08), ("MEDIUM", 0.06), ("HARD", 0.04)]:
+            field = base + rng.normal(0, 0.02)
+            for team in ["A", "B", "C"]:
+                rows.append({"race_id": f"r{r}", "compound": comp, "team": team, "field_slope": field,
+                             "practice_field_wear": field + 0.05, "practice_field_teams": 3.0,
+                             "practice_ref_w6": base + 0.05, "practice_team_wear": np.nan,
+                             "practice_team_laps": 0.0, "team_slope": field + rng.normal(0, 0.01)})
+    t = pd.DataFrame(rows)
+    base = ShrunkPractice(k=1, reference="practice_ref_w6")
+    adj = TeamAdjusted(base, m=10).fit(t, t.team_slope)
+    np.testing.assert_allclose(adj.predict(t), RaceBaseline(base).fit(t).predict(t))
+    assert adj.coef_ == 0.0
