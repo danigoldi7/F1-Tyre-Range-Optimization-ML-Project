@@ -13,7 +13,7 @@ Final project, TCDS27 Advanced Data Science — Daniel Goldberg & Lior Sarid.
 | `data/raw/*.parquet` | One combined table per endpoint, plus `pirelli_compounds.parquet` |
 | `data/raw/openf1_practice/`, `openf1_practice_*.parquet`, `practice_wear.parquet` | Practice sessions (FP1–FP3) laps and stints from OpenF1, and the wear rate of each driver's/team's practice long runs (rebuilt with `uv run python -m f1tyres.practice`) |
 | `data/raw/openmeteo/`, `openmeteo_forecast.parquet` | Day-before weather forecast per race from [Open-Meteo](https://open-meteo.com/) (cached API answers; rebuilt with `uv run python -m f1tyres.forecast`) |
-| `docs/` | Project proposal (`F1_Project_Proposal.pptx`) and the scripts that made it |
+| `docs/` | Project proposal (`F1_Project_Proposal.pptx`) and the scripts that made it; `test_set_plan.md`, the test-set plan committed before the test set was opened |
 
 The data is committed, so you don't have to download it again. Rerunning `F1_api.ipynb` reads from the cache and only fetches races that are missing.
 
@@ -100,6 +100,7 @@ Or open `EDA_Pipeline.ipynb` and *Run All*. It does both steps and shows the res
 | `race_compound.py` | **The current target:** one wear rate per race and compound, pooled over the field with a free offset per stint; the practice field wear feature; the ladder of eight models (rules, practice model, ridge, Huber, random forest, LightGBM, nearest races), light tuning and the selection rule with the guardrail, scored by CV, 2023 → 2024 and validation; practice references from earlier races only (`practice_ref_w6`: the last 6 races), and a walk-forward that refits before every race of 2024 and 2025 rounds 1–12. Run alone: `uv run python -m f1tyres.race_compound` |
 | `race_team.py` | The pre-registered per-team adjustment (race × compound × team): target, team practice laps, the adjusted model vs its baseline in CV, 2023 → 2024, validation and walk-forward, and the decision rule (result: dropped). Run alone: `uv run python -m f1tyres.race_team` |
 | `strategy.py` | The decision metric: turns predicted wear into the stop plan a strategist would pick (1–3 stops, two compounds, best stint lengths) and scores its regret, the seconds it loses against the plan from the true wear. Run alone: `uv run python -m f1tyres.strategy` |
+| `final_test.py` | Opens the locked test set (2025 rounds 13–24) once, exactly as `docs/test_set_plan.md` (committed before) says: the frozen practice model vs the rule, walk-forward and static, in laps of range and seconds per race. Run alone: `uv run python -m f1tyres.final_test` |
 | `race_compound_eda.py` | Diagnostics for the checkpoint: where wear variance sits, normality per feature, SHAP for the ridge, the rejected practice filter, per-compound guardrails |
 | `errors.py` | Error analysis: slice validation errors by a column (e.g. tyre age) and compare models' MAE and bias |
 | `practice.py` | Practice long-run wear per driver and team, per compound, from the same weekend's FP1–FP3 (a pre-race input; the rows stay race laps) |

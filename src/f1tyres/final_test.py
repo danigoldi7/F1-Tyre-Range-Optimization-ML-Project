@@ -101,3 +101,20 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def practice_signal_by_split(table: pd.DataFrame) -> pd.DataFrame:
+    """Within-compound correlation of practice (against the last 6 races) with race wear, per
+    split: does the signal the model relies on still hold in the test races?"""
+    rows = []
+    for name, d in split_frames(table).items():
+        if name == "stress":
+            continue                                   # 2026 stays closed
+        d = d.dropna(subset=["practice_vs_ref"])
+        dy = d[R.TARGET] - d.groupby("compound")[R.TARGET].transform("median")
+        rows.append({"split": name, "rows": len(d), "practice_vs_race_wear_r": d.practice_vs_ref.corr(dy),
+                     "median_wear_HARD": d.loc[d.compound == "HARD", R.TARGET].median(),
+                     "median_wear_MEDIUM": d.loc[d.compound == "MEDIUM", R.TARGET].median(),
+                     "median_wear_SOFT": d.loc[d.compound == "SOFT", R.TARGET].median(),
+                     "share_at_60_lap_cap": (tyre_range(d[R.TARGET]) >= 60).mean()})
+    return pd.DataFrame(rows).set_index("split")
