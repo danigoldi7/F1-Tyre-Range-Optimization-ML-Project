@@ -24,15 +24,16 @@ recommendation, with every output saved (readable without running it).
 | Path | What |
 |---|---|
 | **`Final_6Dec.ipynb`** | **The main notebook (6.12).** The problem, the data and how the tests were kept honest; the wear EDA; Q1 (wear before the race), Q2 (wear during the race), the undercut side check, and **Q3, the main result**, with circuit clusters, error analysis and three explained cases; what a strategist and a director can do with it; limits; how to reproduce |
-| `PitPrediction.ipynb` | Q3 in full: project card (`docs/pit_plan.md`), the car × lap table, EDA, four models and the selection rule, guardrails and calibration, global SHAP, alerts for the pit wall, the 2026 test opened once, recalibration, **circuit clusters (k-means + PCA), error analysis by subgroup, three local SHAP cases** (`docs/pit_analysis_plan.md`) |
-| `InRace_Strategy.ipynb` | Q2 in full: at 25–50% of a race, how fast will each compound wear for the rest of it? (`docs/inrace_plan.md`, `docs/inrace_test_plan.md`) |
-| `Checkpoint_2Dec.ipynb` | Q1 in full (the 2.12 checkpoint): one wear rate per race × compound, EDA, eight models, the selection rule, SHAP, walk-forward, the decision metric in seconds, and the locked test (`docs/test_set_plan.md`) |
-| `Undercut_Check.ipynb` | Side check: when a car pits first from close behind, does it come out ahead? |
-| `EDA_Pipeline.ipynb` | The first checkpoint version: cleaning funnel, lap-level EDA, race-ordered split, baseline ladder |
+| *Working notebooks, in the order the work happened:* | |
 | `F1_api.ipynb` | Downloads the race data from the [OpenF1 API](https://openf1.org) (2023 through Qatar 2026) and Pirelli C1–C6 grades ([ARIS](https://github.com/AnassNadeem/ARIS)) |
+| `EDA_Pipeline.ipynb` | The first checkpoint version: cleaning funnel, lap-level EDA, race-ordered split, baseline ladder |
+| `Checkpoint_2Dec.ipynb` | Q1 in full (the 2.12 checkpoint): one wear rate per race × compound, EDA, eight models, the selection rule, SHAP, walk-forward, the decision metric in seconds, and the locked test (`docs/test_set_plan.md`) |
+| `InRace_Strategy.ipynb` | Q2 in full: at 25–50% of a race, how fast will each compound wear for the rest of it? (`docs/inrace_plan.md`, `docs/inrace_test_plan.md`) |
+| `Undercut_Check.ipynb` | Side check: when a car pits first from close behind, does it come out ahead? |
+| `PitPrediction.ipynb` | Q3 in full: project card (`docs/pit_plan.md`), the car × lap table, EDA, four models and the selection rule, guardrails and calibration, global SHAP, alerts for the pit wall, the 2026 test opened once, recalibration, **circuit clusters (k-means + PCA), error analysis by subgroup, three local SHAP cases** (`docs/pit_analysis_plan.md`) |
 | `src/f1tyres/` | All pipeline code (see below); the notebooks only call it |
 | `tests/` | 51 tests: cleaning, splits, that no input ever uses the future, the clustering and the label checks |
-| `docs/` | The proposal (`F1_Project_Proposal.pptx`) and every project card and test plan, each committed before its result |
+| `docs/` | The final presentation (`F1_Final_Presentation.pptx`), the proposal (`F1_Project_Proposal.pptx`), the scripts that built both, and every project card and test plan, each committed before its result |
 | `data/raw/` | The API data, committed: OpenF1 race and practice tables, Pirelli grades, Open-Meteo forecasts |
 
 ## Quick start (for testers and graders)
