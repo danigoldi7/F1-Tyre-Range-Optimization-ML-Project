@@ -25,10 +25,6 @@ dependencies = [
     "matplotlib",
 ]
 
-[project.optional-dependencies]
-# Streamlit demo for the deployment bonus; install with `uv sync --extra demo`
-demo = ["streamlit"]
-
 [dependency-groups]
 dev = [
     "jupyter",
@@ -50,3 +46,4 @@ target-version = "py312"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]        # tests find the package even if the editable install is skipped
