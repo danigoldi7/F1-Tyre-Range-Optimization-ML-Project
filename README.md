@@ -1,25 +1,39 @@
-# How many laps will each tyre compound last?
+# From tyre wear to pit stops: what public F1 data can tell a race strategist
 
 Final project, TCDS27 Advanced Data Science — Daniel Goldberg & Lior Sarid.
+
+**Main notebook: [`Final_6Dec.ipynb`](Final_6Dec.ipynb)**, the whole story from the raw data to the
+recommendation, with every output saved (readable without running it).
+
+## The answer in five lines
+
+1. **We set out to predict tyre wear** so the strategist could plan stops, and built a reliable measure of it
+   (one wear rate per race and compound; half the field agrees with the other half at r = 0.85).
+2. **Before the race, no model beats one median per compound** on the locked test set (Q1).
+3. **During the race, the race's own laps help in 2023–24 but not in 2025 or on the locked 2026 test** (Q2):
+   public lap times mix wear with tyre saving, fuel, track evolution and energy management.
+4. **So we asked what teams *do*: will this car pit in the next 3 laps?** On the locked 2026 test (new cars),
+   LightGBM ranks the coming stops **79% better than the tyre-life rule** (PR-AUC 0.29 vs 0.16, 90% CI of the
+   difference +0.09 to +0.18), with calibrated probabilities (Q3).
+5. **For the pit wall:** a ranked watch-list of the rivals most likely to box, every lap. Trust it least at
+   multi-stop tracks and when a safety car comes out. **For a director:** from public data, rivals'
+   behaviour is predictable; tyre wear isn't.
 
 ## Contents
 
 | Path | What |
 |---|---|
-| `Final_6Dec.ipynb` | **The final presentation (6.12): the whole project in one notebook.** The problem, the data and how the tests were kept honest; the wear EDA; Q1 (wear before the race), Q2 (wear during the race), the undercut side check, and **Q3, the main result: will this car pit in the next 3 laps?** (2026 test: PR-AUC 0.29 vs 0.16, +79%); what a strategist and a director can do with it |
-| `Undercut_Check.ipynb` | **Side check:** when a car pits first from close behind, does it come out ahead? 192 cases 2023–25: within 1 s it worked 88% of the time, beyond 2 s a third; no model beats the gap rule on 2025 |
-| `PitPrediction.ipynb` | **The question that works:** at the end of each lap, will this car pit in the next 3 laps? Project card fixed before any result (`docs/pit_plan.md`), the car × lap table, EDA, four models with a selection rule, guardrails and calibration, SHAP, alerts for the pit wall, and the 2026 test opened once: PR-AUC 0.29 vs 0.16 for the tyre-life rule (+79%, CI above zero) |
-| `InRace_Strategy.ipynb` | **The in-race question:** at 25–50% of a race, how fast will each compound wear for the rest of it? The whole procedure: project card (fixed before any result, `docs/inrace_plan.md`), the in-race table, EDA, seven models with a selection rule, error against race progress, walk-forward, the re-plan decision metric, and the 2026 test plan (`docs/inrace_test_plan.md`) |
-| `Checkpoint_2Dec.ipynb` | **The 5-minute checkpoint (2.12), race × compound model:** why we moved from one lap to one wear rate per race and compound, EDA (target, reliability, practice vs race, normality, the practice shift between seasons), eight models (rules, the practice model, ridge, Huber, random forest, LightGBM, nearest races) chosen between by a rule fixed in advance (lowest CV error among the models worse than the baseline on no compound), all logged to MLflow and scored three ways; the chosen model is the compound's median + this weekend's practice against the last 6 races; the per-compound guardrails, SHAP, a walk-forward over 2024 and 2025 rounds 1–12, and what we tried and dropped. The earlier lap-level version is in the git history (commit `7bce368`) |
-| `EDA_Pipeline.ipynb` | Checkpoint: cleaning funnel, EDA, race-ordered split, baseline ladder and first validation MAE |
-| `F1_api.ipynb` | Downloads Grand Prix race data from the [OpenF1 API](https://openf1.org) (2023 through Qatar 2026, 29 Nov; the 2026 season is still in progress) and Pirelli C1–C6 compound grades ([ARIS](https://github.com/AnassNadeem/ARIS)) |
-| `data/raw/openf1/` | API response cache, one gzipped JSON per endpoint and race |
-| `data/raw/*.parquet` | One combined table per endpoint, plus `pirelli_compounds.parquet` |
-| `data/raw/openf1_practice/`, `openf1_practice_*.parquet`, `practice_wear.parquet` | Practice sessions (FP1–FP3) laps and stints from OpenF1, and the wear rate of each driver's/team's practice long runs (rebuilt with `uv run python -m f1tyres.practice`) |
-| `data/raw/openmeteo/`, `openmeteo_forecast.parquet` | Day-before weather forecast per race from [Open-Meteo](https://open-meteo.com/) (cached API answers; rebuilt with `uv run python -m f1tyres.forecast`) |
-| `docs/` | Project proposal (`F1_Project_Proposal.pptx`) and the scripts that made it; `test_set_plan.md`, the test-set plan committed before the test set was opened |
-
-The data is committed, so you don't have to download it again. Rerunning `F1_api.ipynb` reads from the cache and only fetches races that are missing.
+| **`Final_6Dec.ipynb`** | **The main notebook (6.12).** The problem, the data and how the tests were kept honest; the wear EDA; Q1 (wear before the race), Q2 (wear during the race), the undercut side check, and **Q3, the main result**, with circuit clusters, error analysis and three explained cases; what a strategist and a director can do with it; limits; how to reproduce |
+| `PitPrediction.ipynb` | Q3 in full: project card (`docs/pit_plan.md`), the car × lap table, EDA, four models and the selection rule, guardrails and calibration, global SHAP, alerts for the pit wall, the 2026 test opened once, recalibration, **circuit clusters (k-means + PCA), error analysis by subgroup, three local SHAP cases** (`docs/pit_analysis_plan.md`) |
+| `InRace_Strategy.ipynb` | Q2 in full: at 25–50% of a race, how fast will each compound wear for the rest of it? (`docs/inrace_plan.md`, `docs/inrace_test_plan.md`) |
+| `Checkpoint_2Dec.ipynb` | Q1 in full (the 2.12 checkpoint): one wear rate per race × compound, EDA, eight models, the selection rule, SHAP, walk-forward, the decision metric in seconds, and the locked test (`docs/test_set_plan.md`) |
+| `Undercut_Check.ipynb` | Side check: when a car pits first from close behind, does it come out ahead? |
+| `EDA_Pipeline.ipynb` | The first checkpoint version: cleaning funnel, lap-level EDA, race-ordered split, baseline ladder |
+| `F1_api.ipynb` | Downloads the race data from the [OpenF1 API](https://openf1.org) (2023 through Qatar 2026) and Pirelli C1–C6 grades ([ARIS](https://github.com/AnassNadeem/ARIS)) |
+| `src/f1tyres/` | All pipeline code (see below); the notebooks only call it |
+| `tests/` | 51 tests: cleaning, splits, that no input ever uses the future, the clustering and the label checks |
+| `docs/` | The proposal (`F1_Project_Proposal.pptx`) and every project card and test plan, each committed before its result |
+| `data/raw/` | The API data, committed: OpenF1 race and practice tables, Pirelli grades, Open-Meteo forecasts |
 
 ## Quick start (for testers and graders)
 
@@ -28,107 +42,109 @@ All the data is in the repository (`data/raw/`), so nothing is downloaded and no
 ```bash
 git clone https://github.com/danigoldi7/F1-Tyre-Range-Optimization-ML-Project.git
 cd F1-Tyre-Range-Optimization-ML-Project
-uv sync                      # exact locked versions (see Setup below to install uv)
-uv run jupyter lab           # open EDA_Pipeline.ipynb -> Run All (about 1 minute)
+uv sync                      # exact locked versions (install uv: see Setup)
+uv run jupyter lab           # open Final_6Dec.ipynb -> Run All (about 5 minutes on an M-series laptop; allow 15 on a slower CPU)
 ```
 
 Without uv: `python3.12 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt && pip install -e .`, then `jupyter lab`.
 
-On **Google Colab**: run `!git clone https://github.com/danigoldi7/F1-Tyre-Range-Optimization-ML-Project.git && cd F1-Tyre-Range-Optimization-ML-Project && pip install -q -e .`, then `%cd F1-Tyre-Range-Optimization-ML-Project` and run the notebook cells. The notebook imports from `src/` even when the package isn't installed.
-
-## Setup
-
-Dependencies are managed with [uv](https://docs.astral.sh/uv/) and locked in `uv.lock`, so every machine gets the same versions.
-
-1. Install uv: `curl -LsSf https://astral.sh/uv/install.sh | sh` (macOS/Linux) or `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"` (Windows).
-2. From the repository root, create the environment (uv downloads Python 3.12 if needed):
-
-   ```bash
-   uv sync                  # everything needed to run the pipeline and notebooks
-   uv sync --all-extras     # also the Streamlit demo
-   ```
-
-3. Open the notebooks with the project environment: `uv run jupyter lab`.
-
-## Run the pipeline
-
-```bash
-uv run python -m f1tyres.forecast # day-before weather forecasts (cached; only fetches new races)
-uv run python -m f1tyres.practice # practice long-run wear (cached; first download ~20 min)
-uv run python -m f1tyres.clean   # raw parquet -> data/processed/model_laps.parquet (~10 s)
-uv run python -m f1tyres.validate # data checks on the raw and cleaned data (0 failures expected)
-uv run python -m f1tyres.train   # lap-level baseline ladder, validation MAE, logged to MLflow
-uv run python -m f1tyres.race_compound  # race x compound ladder (CV, 2023->2024, validation), logged to MLflow
-uv run pytest                    # checks on cleaning, split and models
-```
-
-Or open `EDA_Pipeline.ipynb` and *Run All*. It does both steps and shows the results.
+On **Google Colab**: `!git clone https://github.com/danigoldi7/F1-Tyre-Range-Optimization-ML-Project.git`, `%cd F1-Tyre-Range-Optimization-ML-Project`, `!pip install -q -e .`, then run the notebook cells. The notebooks import from `src/` even when the package isn't installed.
 
 **macOS only:** LightGBM needs OpenMP. If `import lightgbm` fails, run `brew install libomp`.
 
-## Layout
+## Setup
 
-| Path | What |
-|---|---|
-| `pyproject.toml`, `uv.lock`, `.python-version` | Dependencies, locked versions, Python 3.12 |
-| `requirements.txt` | The same locked versions for pip users, made with `uv export --no-hashes --no-emit-project` |
-| `src/f1tyres/` | Pipeline code: `config`, `clean`, `features`, `split`, `train` |
-| `data/processed/` | Tables built by the pipeline (not committed; rebuilt on every run) |
-| `tests/` | Tests, run with `uv run pytest` |
-| `mlflow.db`, `mlruns/` | MLflow runs (not committed); browse with `uv run mlflow ui --backend-store-uri sqlite:///mlflow.db` |
+Dependencies are managed with [uv](https://docs.astral.sh/uv/) and locked in `uv.lock`, so every machine gets the same versions (Python 3.12, `.python-version`). `requirements.txt` holds the same versions for pip users (`uv export --no-hashes --no-emit-project`).
 
-## What the notebook does
+1. Install uv: `curl -LsSf https://astral.sh/uv/install.sh | sh` (macOS/Linux) or `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"` (Windows).
+2. From the repository root: `uv sync`.
+3. Open the notebooks with the project environment: `uv run jupyter lab`.
 
-`EDA_Pipeline.ipynb` tells the story top to bottom. Each code cell has a one-line note above it.
+The random seed is fixed in one place (`src/f1tyres/config.py`, `SEED = 42`).
 
-| Section | What happens |
-|---|---|
-| Setup | Load libraries and our code from `src/` |
-| 1. Clean the data | Grand Prix races only (no qualifying, practice or sprints). Keep only laps that reflect tyre wear (no pit, safety-car, wet or traffic laps) and compute the target: seconds lost vs the stint's first laps, fuel-corrected |
-| 2. What's left | Size of the clean table (≈74k laps, 81 races), the 24 pre-race features (23 used by the models) and what each means, missing values |
-| 3. EDA | Wear by compound, Pirelli grade, circuit, temperature; a race strategy chart; which tracks eat tyres; when a stint has lost a pit stop's worth of time; circuit coverage and street vs permanent tracks |
-| 4. The split | Train 2023–24, validation 2025 rounds 1–12, test 2025 rounds 13–24 (closed), 2026 stress test |
-| 5. Baselines | The ladder (prior, rule, ridge, LightGBM defaults) in sklearn Pipelines; first validation MAE: **0.684 s/lap** (one wear line per compound). A feature ablation on train-CV shows which features help |
-| 6. Next steps | Plan for the final submission |
+## Run the pipeline from the command line
+
+```bash
+uv run python -m f1tyres.clean            # raw parquet -> data/processed/model_laps.parquet (~10 s)
+uv run python -m f1tyres.validate         # data checks on the raw and cleaned data (0 failures expected)
+uv run pytest                             # 51 tests
+uv run python -m f1tyres.race_compound    # Q1 model ladder        (MLflow experiment: race-compound)
+uv run python -m f1tyres.final_test       # Q1 locked test (2025 rounds 13-24)
+uv run python -m f1tyres.inrace           # Q2 model ladder        (MLflow: in-race)
+uv run python -m f1tyres.undercut         # undercut side check
+uv run python -m f1tyres.pitpredict       # Q3 model ladder        (MLflow: pit-prediction)
+uv run python -m f1tyres.pit_analysis     # Q3 circuit clusters, error analysis, local SHAP
+uv run mlflow ui --backend-store-uri sqlite:///mlflow.db
+```
+
+The data refreshers (`f1tyres.forecast`, `f1tyres.practice`, `F1_api.ipynb`) read from the committed cache and only fetch races that are missing.
+
+## How the tests were kept honest
+
+- **Split by time, whole races:** train 2023–24, validation 2025, test 2025 rounds 13–24 for Q1 and the
+  2026 season for Q2 and Q3. Laps are never shuffled across races; CV inside 2023–24 uses expanding,
+  race-ordered folds (`split.race_ordered_folds`).
+- **No leakage:** every step that learns from data (imputation, scaling, one-hot encoding, the circuit
+  clustering) lives inside a scikit-learn `Pipeline`, fitted on training folds only. Every input is known at
+  prediction time; tests check that changing future laps changes no input.
+- **Pre-registration:** for each question the project card (target, metric, baseline, success criterion,
+  selection rule) and the test plan were committed to git **before** the first result:
+
+  | Question | Card / plan | Test opened |
+  |---|---|---|
+  | Q1 | `docs/test_set_plan.md` (`8e9836b`) | `1291385` |
+  | Q2 | `docs/inrace_plan.md` (`207a046`), `docs/inrace_test_plan.md` | `f3fe2ae` |
+  | Q3 | `docs/pit_plan.md` (`5220172`) | `d70c0e4` |
+  | Q3 analysis | `docs/pit_analysis_plan.md` (`8ec310e`) | uses 2025 only |
+
+- **The 2026 season was read twice, for two different questions:** first as the Q2 test (wear during the
+  race), then as the Q3 test (pit stops). The Q3 card was committed after the Q2 test had been opened; its
+  target, inputs and models share nothing with Q2, and no Q3 choice was made on 2026.
 
 ## What the code in `src/f1tyres/` does
 
 | File | Job |
 |---|---|
 | `config.py` | Paths, random seed, cleaning thresholds, split years, feature list: every setting in one place |
-| `clean.py` | Raw OpenF1 race tables → one clean lap per row, with the target and the 24 pre-race features (history features use earlier races only). Run alone: `uv run python -m f1tyres.clean` |
-| `split.py` | Labels each race train / val / test / stress and builds time-ordered CV folds, so the model never trains on the future |
-| `features.py` | The preprocessing Pipeline (fill missing values, one-hot encode, scale, wear terms), fitted on training data only to avoid leakage |
-| `train.py` | The baseline models, scoring on validation, train-CV feature ablation, and MLflow logging. Run alone: `uv run python -m f1tyres.train` |
-| `stints.py` | Stint-level target: each stint's wear rate (Theil–Sen), scored in laps of tyre range (`tyre_range`, `range_mae`) |
-| `race_compound.py` | **The current target:** one wear rate per race and compound, pooled over the field with a free offset per stint; the practice field wear feature; the ladder of eight models (rules, practice model, ridge, Huber, random forest, LightGBM, nearest races), light tuning and the selection rule with the guardrail, scored by CV, 2023 → 2024 and validation; practice references from earlier races only (`practice_ref_w6`: the last 6 races), and a walk-forward that refits before every race of 2024 and 2025 rounds 1–12. Run alone: `uv run python -m f1tyres.race_compound` |
-| `race_team.py` | The pre-registered per-team adjustment (race × compound × team): target, team practice laps, the adjusted model vs its baseline in CV, 2023 → 2024, validation and walk-forward, and the decision rule (result: dropped). Run alone: `uv run python -m f1tyres.race_team` |
-| `strategy.py` | The decision metric: turns predicted wear into the stop plan a strategist would pick (1–3 stops, two compounds, best stint lengths) and scores its regret, the seconds it loses against the plan from the true wear. Run alone: `uv run python -m f1tyres.strategy` |
-| `final_test.py` | Opens the locked test set (2025 rounds 13–24) once, exactly as `docs/test_set_plan.md` (committed before) says: the frozen practice model vs the rule, walk-forward and static, in laps of range and seconds per race. Run alone: `uv run python -m f1tyres.final_test` |
-| `inrace.py` | The in-race table (inputs from laps up to the decision lap, target from laps after it), the models, tuning and selection, walk-forward and re-plan regret, MLflow (experiment `in-race`). Run alone: `uv run python -m f1tyres.inrace` |
-| `pitpredict.py` | Pit-stop prediction: the car × lap table built from raw laps and stints (inputs from laps up to L, target a stop on L+1..L+3), the tyre-life baseline, logistic / random forest / LightGBM, PR-AUC, calibration and alerts, the guardrail and selection, MLflow (experiment `pit-prediction`), and `open_test` for 2026. Run alone: `uv run python -m f1tyres.pitpredict` |
-| `undercut.py` | The undercut side check: when a car pits first from ≤ 3 s behind, does it come out ahead? The gap rule against a model with every input known at the decision. Run alone: `uv run python -m f1tyres.undercut` |
-| `race_compound_eda.py` | Diagnostics for the checkpoint: where wear variance sits, normality per feature, SHAP for the ridge, the rejected practice filter, per-compound guardrails |
-| `errors.py` | Error analysis: slice validation errors by a column (e.g. tyre age) and compare models' MAE and bias |
-| `practice.py` | Practice long-run wear per driver and team, per compound, from the same weekend's FP1–FP3 (a pre-race input; the rows stay race laps) |
-| `forecast.py` | Third data source: the air temperature forecast the day before each race (Open-Meteo, GFS model), averaged over the race window |
-| `validate.py` | Automatic data checks (completeness, duplicates, race-only sessions, course size rules, history looks only backwards). Run alone: `uv run python -m f1tyres.validate` |
+| `clean.py` | Raw OpenF1 race tables → one clean lap per row, with the wear target and the pre-race features (history features use earlier races only) |
+| `validate.py` | Automatic data checks (completeness, duplicates, race-only sessions, course size rules, history looks only backwards) |
+| `split.py` | Labels each race train / val / test / stress and builds race-ordered CV folds |
+| `features.py`, `train.py` | The first, lap-level pipeline and baseline ladder (checkpoint `EDA_Pipeline.ipynb`) |
+| `stints.py` | Stint-level wear rate (Theil–Sen) and tyre range in laps |
+| `race_compound.py` | **Q1:** one wear rate per race × compound; eight models, tuning, the selection rule and guardrail, CV, 2023 → 2024 and validation; walk-forward |
+| `race_compound_eda.py`, `errors.py` | Q1 diagnostics: variance decomposition, normality, SHAP for the ridge, error slices |
+| `race_team.py` | The pre-registered per-team adjustment for Q1 (result: dropped) |
+| `practice.py`, `forecast.py` | Pre-race inputs: practice long-run wear (FP1–FP3) and the day-before weather forecast (Open-Meteo) |
+| `walkforward.py`, `experiments.py` | Q1 walk-forward refits and exploratory attempts (not logged) |
+| `strategy.py` | The decision metric: turns predicted wear into the stop plan a strategist would pick and scores its regret in seconds |
+| `final_test.py` | Opens the Q1 locked test once, as `docs/test_set_plan.md` says |
+| `inrace.py` | **Q2:** the in-race table, models, selection, walk-forward, re-plan regret, the 2026 test |
+| `undercut.py` | The undercut side check |
+| `pitpredict.py` | **Q3:** the car × lap table (inputs from laps ≤ L, target a stop on L+1..L+3), the tyre-life rule, logistic / random forest / LightGBM tuned by grid search in race-ordered CV, PR-AUC, alerts, guardrail and selection, bootstrap CI over races, the 2026 test, recalibration |
+| `pit_analysis.py` | **Q3 judgement:** circuit strategy clusters (k-means + PCA, inside the Pipeline) and the pre-registered test of the cluster as an input; error analysis by subgroup; phantom stops (stints with no tyre change) as a label-noise check; three local SHAP cases |
 
 ## Data coverage and known gaps
 
-- **Races only as rows:** every lap we predict is from a Grand Prix race. Qualifying and sprints are never used. Practice long runs (FP1–FP3, before the race) are used only as a pre-race input.
-- **2023–2025 complete**, 70 races. **2026: 22 races, through Qatar (29 Nov 2026)**. Bahrain and Saudi Arabia 2026 were cancelled, and Abu Dhabi (6 Dec) hadn't been raced when the data was downloaded. 2026 is only a stress test, never used for training or model choice.
-- **Miami 2025:** OpenF1 itself is missing about 40% of its laps. The laps that exist are used.
-- **Pirelli grades** are missing for some 2026 races (no published nomination in the ARIS file yet); they're left missing, never guessed.
+- **Races only as rows:** every row is from a Grand Prix race. Qualifying and sprints are never used; practice long runs are only a pre-race input for Q1.
+- **2023–2025 complete**, 70 races; **2026: 22 races, through Qatar (29 Nov 2026)** (Bahrain and Saudi Arabia cancelled; Abu Dhabi not yet raced). Wet races are excluded: 81 dry races in all.
+- **Miami 2025:** OpenF1 is missing about 40% of its laps; the laps that exist are used.
+- **Phantom stops:** OpenF1 sometimes starts a new stint on the same, still-ageing tyres (a pit-lane pass, a red flag or a glitch). 256 in all seasons, most in Montreal 2025 (40% of that race's "stops"). The Q3 target counts them; removing them changes the 2025 result from +87% to +91% over the rule (`pit_analysis.py`).
+- **Pirelli grades** are missing for some 2026 races; they're left missing, never guessed.
 
-## Data licences
+## Data licences and sources
 
-- OpenF1: CC BY-NC-SA 4.0 (non-commercial, educational use)
-- ARIS `nominations.json`: MIT
+- OpenF1 ([openf1.org](https://openf1.org)): CC BY-NC-SA 4.0 (non-commercial, educational use)
+- ARIS `nominations.json` ([github.com/AnassNadeem/ARIS](https://github.com/AnassNadeem/ARIS)): MIT
 - Weather forecasts: [Weather data by Open-Meteo.com](https://open-meteo.com/), CC BY 4.0 (free tier, non-commercial use)
 
 ## Use of AI tools
 
-We used Claude (Claude Code) as a coding assistant: to scaffold the `src/f1tyres` modules
-(cleaning filters, race-ordered split, baseline ladder), write tests, and draft the checkpoint
-notebook. We reviewed and ran every step, and checked each claim in the notebook against its output.
+We used **Claude (Claude Code)** throughout, as a pair programmer and reviewer:
+- **Code:** it wrote most of the first drafts of the `src/f1tyres` modules (cleaning, splits, model ladders,
+  the pit-stop table, clustering and error analysis) and the tests, from our specifications.
+- **Notebooks:** it drafted the notebook cells and text, which we edited.
+- **Review:** it checked the work against the course requirements and suggested leakage tests.
+
+The decisions were ours: the questions, the targets and units, the metrics, the success criteria and the
+pivots between questions. We ran every step, read every output, and checked each claim in the notebooks
+against the numbers it reports. We can explain every line.
