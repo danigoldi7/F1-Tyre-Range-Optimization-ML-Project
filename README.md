@@ -33,7 +33,7 @@ recommendation, with every output saved (readable without running it).
 | `PitPrediction.ipynb` | Q3 in full: project card (`docs/pit_plan.md`), the car × lap table, EDA, four models and the selection rule, guardrails and calibration, global SHAP, alerts for the pit wall, the 2026 test opened once, recalibration, **circuit clusters (k-means + PCA), error analysis by subgroup, three local SHAP cases** (`docs/pit_analysis_plan.md`) |
 | `src/f1tyres/` | All pipeline code (see below); the notebooks only call it |
 | `tests/` | 51 tests: cleaning, splits, that no input ever uses the future, the clustering and the label checks |
-| `docs/` | The final presentation (`F1_Final_Presentation.pptx`), the proposal (`F1_Project_Proposal.pptx`), the scripts that built both, and every project card and test plan, each committed before its result |
+| `docs/` | The final report (`F1_Final_Report.pdf`, 6 pages, with the model card), the final presentation (`F1_Final_Presentation.pptx`), the proposal (`F1_Project_Proposal.pptx`), the scripts that built both, and every project card and test plan, each committed before its result |
 | `data/raw/` | The API data, committed: OpenF1 race and practice tables, Pirelli grades, Open-Meteo forecasts |
 
 ## Quick start (for testers and graders)
