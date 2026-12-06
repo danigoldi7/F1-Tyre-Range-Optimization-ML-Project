@@ -32,3 +32,6 @@ mlartifacts/
 data/processed/*
 !data/processed/.gitkeep
 mlflow.db
+
+# Course materials (copyrighted, not ours to publish)
+Resources for AI/
