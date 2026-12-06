@@ -34,7 +34,7 @@ output saved (readable without running it). See [Leakage audit](#leakage-audit) 
 | `PitPrediction.ipynb` | Q3 in full: project card (`docs/pit_plan.md`), the car × lap table, EDA, four models and the selection rule, guardrails and calibration, global SHAP, alerts for the pit wall, the 2026 test opened once, recalibration, **circuit clusters (k-means + PCA), error analysis by subgroup, three local SHAP cases** (`docs/pit_analysis_plan.md`) |
 | `src/f1tyres/` | All pipeline code (see below); the notebooks only call it |
 | `tests/` | 56 tests: cleaning, splits, that no input ever uses the future (including chronological counterfactuals: a rival's stop or lap after the prediction time changes no input), the clustering and the label checks |
-| `docs/` | The final report (`F1_Final_Report.pdf`, 6 pages, with the model card), the final presentation (`F1_Final_Presentation.pptx`), the proposal (`F1_Project_Proposal.pptx`), the scripts that built both, and every project card and test plan, each committed before its result |
+| `docs/` | The final report (`F1_Final_Report.pdf`, 5 pages, with the model card), the final presentation (`F1_Final_Presentation.pptx`), the proposal (`F1_Project_Proposal.pptx`), the scripts that built both, and every project card and test plan, each committed before its result |
 | `data/raw/` | The API data, committed: OpenF1 race and practice tables, Pirelli grades, Open-Meteo forecasts |
 
 ## Quick start (for testers and graders)
@@ -147,7 +147,7 @@ The data refreshers (`f1tyres.forecast`, `f1tyres.practice`, `F1_api.ipynb`) rea
 - **Races only as rows:** every row is from a Grand Prix race. Qualifying and sprints are never used; practice long runs are only a pre-race input for Q1.
 - **2023–2025 complete**, 70 races; **2026: 22 races, through Qatar (29 Nov 2026)** (Bahrain and Saudi Arabia cancelled; Abu Dhabi not yet raced). Wet races are excluded: 81 dry races in all.
 - **Miami 2025:** OpenF1 is missing about 40% of its laps; the laps that exist are used.
-- **Phantom stops:** OpenF1 sometimes starts a new stint on the same, still-ageing tyres (a pit-lane pass, a red flag or a glitch). 256 in all seasons, most in Montreal 2025 (40% of that race's "stops"). The Q3 target counts them; removing them changes the 2025 result from +87% to +91% over the rule (`pit_analysis.py`).
+- **Phantom stops:** OpenF1 sometimes starts a new stint on the same, still-ageing tyres (a pit-lane pass, a red flag or a glitch). 256 in all seasons, most in Montreal 2025 (40% of that race's "stops"). The Q3 target counts them; removing them changes the 2025 result from +72% to +76% over the rule (`pit_analysis.py`).
 - **Pirelli grades** are missing for some 2026 races; they're left missing, never guessed.
 
 ## Data licences and sources
