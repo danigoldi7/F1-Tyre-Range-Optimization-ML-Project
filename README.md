@@ -2,8 +2,7 @@
 
 Final project, TCDS27 Advanced Data Science — Daniel Goldberg & Lior Sarid.
 
-**Main notebook: [`Final_6Dec_noleak.ipynb`](Final_6Dec_noleak.ipynb)**, the leak-free version of
-[`Final_6Dec.ipynb`](Final_6Dec.ipynb): the whole story from the raw data to the recommendation, with every
+**Main notebook: [`Final_6Dec.ipynb`](Final_6Dec.ipynb)**, leak-free: the whole story from the raw data to the recommendation, with every
 output saved (readable without running it). See [Leakage audit](#leakage-audit) for what changed.
 
 ## The answer in five lines
@@ -25,8 +24,7 @@ output saved (readable without running it). See [Leakage audit](#leakage-audit) 
 
 | Path | What |
 |---|---|
-| **`Final_6Dec_noleak.ipynb`** | **The main notebook, leak-free.** `Final_6Dec.ipynb` with the leakage fixes below, every number recomputed, and a before/after leakage check for Q3 and Q2 |
-| `Final_6Dec.ipynb` | The notebook as presented on 6.12 (kept for the record; its saved outputs are from the original code). The problem, the data and how the tests were kept honest; the wear EDA; Q1 (wear before the race), Q2 (wear during the race), the undercut side check, and **Q3, the main result**, with circuit clusters, error analysis and three explained cases; what a strategist and a director can do with it; limits; how to reproduce |
+| **`Final_6Dec.ipynb`** | **The main notebook, leak-free** (the leakage fixes below, every number recomputed, and a before/after leakage check for Q3 and Q2). The problem, the data and how the tests were kept honest; the wear EDA; Q1 (wear before the race), Q2 (wear during the race), the undercut side check, and **Q3, the main result**, with circuit clusters, error analysis and three explained cases; what a strategist and a director can do with it; limits; how to reproduce |
 | *Working notebooks, in the order the work happened:* | |
 | `F1_api.ipynb` | Downloads the race data from the [OpenF1 API](https://openf1.org) (2023 through Qatar 2026) and Pirelli C1–C6 grades ([ARIS](https://github.com/AnassNadeem/ARIS)) |
 | `EDA_Pipeline.ipynb` | The first checkpoint version: cleaning funnel, lap-level EDA, race-ordered split, baseline ladder |
@@ -47,7 +45,7 @@ All the data is in the repository (`data/raw/`), so nothing is downloaded and no
 git clone https://github.com/danigoldi7/F1-Tyre-Range-Optimization-ML-Project.git
 cd F1-Tyre-Range-Optimization-ML-Project
 uv sync                      # exact locked versions (install uv: see Setup)
-uv run jupyter lab           # open Final_6Dec_noleak.ipynb -> Run All (about 9 minutes on a laptop CPU)
+uv run jupyter lab           # open Final_6Dec.ipynb -> Run All (about 9 minutes on a laptop CPU)
 ```
 
 Without uv: `python3.12 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt && pip install -e .`, then `jupyter lab`.
@@ -59,7 +57,7 @@ On **Google Colab**: `!git clone https://github.com/danigoldi7/F1-Tyre-Range-Opt
 ## Leakage audit
 
 A review against the course rule "every feature must exist at prediction time" found these leaks. All are fixed
-in `src/f1tyres/` (the fixed code paths are the defaults) and shown before/after in `Final_6Dec_noleak.ipynb`.
+in `src/f1tyres/` (the fixed code paths are the defaults) and shown before/after in `Final_6Dec.ipynb`.
 
 | # | Where | Leak | Fix | Effect |
 |---|---|---|---|---|
@@ -69,8 +67,8 @@ in `src/f1tyres/` (the fixed code paths are the defaults) and shown before/after
 | 4 | `race_laps` | Winner's final lap count, known after the race | `validate` checks every shortened race was shortened before lap 1 (Monza 2023, Spielberg 2025: aborted starts); Q1 uses `scheduled_laps` | None measurable |
 | 5 | Wet races; undercut cases | Selected by what happened later in the race | Kept, stated as scope (dry races; answered undercuts) | — |
 
-Also fixed: `Final_6Dec.ipynb` could not Run All on a fresh clone (`data/processed/model_laps.parquet` was never
-written); the new notebook writes it. The 2026 test was opened once with the original code and re-scored once
+Also fixed: the notebook could not Run All on a fresh clone (`data/processed/model_laps.parquet` was never
+written); it now writes it. The 2026 test was opened once with the original code and re-scored once
 after the fix, with no other change (same models, grids, selection rules, seed).
 
 ## Setup
@@ -166,7 +164,7 @@ We used **Claude (Claude Code)** throughout, as a pair programmer and reviewer:
 - **Notebooks:** it drafted the notebook cells and text, which we edited.
 - **Review:** it checked the work against the course requirements and suggested leakage tests.
 - **Leakage audit:** a ChatGPT review flagged the look-ahead in the pit-stop table; Claude Code confirmed it,
-  audited the rest of the pipeline, wrote the fixes, the counterfactual tests and `Final_6Dec_noleak.ipynb`.
+  audited the rest of the pipeline, wrote the fixes, the counterfactual tests and `Final_6Dec.ipynb`.
 
 The decisions were ours: the questions, the targets and units, the metrics, the success criteria and the
 pivots between questions. We ran every step, read every output, and checked each claim in the notebooks

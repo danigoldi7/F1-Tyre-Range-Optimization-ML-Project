@@ -123,7 +123,7 @@ def race_rows(meta, laps: pd.DataFrame, stints: pd.DataFrame, neutral: set, pit_
     return pd.DataFrame(rows)
 
 
-# --- The leak-free table (Final_6Dec_noleak.ipynb) ------------------------------------------
+# --- The leak-free table (Final_6Dec.ipynb) -------------------------------------------------
 #
 # race_rows() above builds the "end of lap L" snapshot from T.loc[L]: every car's OWN lap-L
 # crossing. A car behind crosses lap L after car d does, so d's rival inputs (gap_behind,
