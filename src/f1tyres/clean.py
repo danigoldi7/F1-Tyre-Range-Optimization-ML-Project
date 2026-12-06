@@ -125,7 +125,7 @@ def attach_weather(laps: pd.DataFrame, weather: pd.DataFrame) -> pd.DataFrame:
 # --- Main cleaning ------------------------------------------------------------
 
 
-def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.DataFrame:
+def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True, pool_only: bool = False) -> pd.DataFrame:
     """Raw OpenF1 tables -> one clean lap per row, with features and the target.
 
     Each filter is logged so the notebook can show how many laps it removed.
@@ -172,6 +172,19 @@ def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.
     m = attach_weather(m, raw["weather"])
     m = step("no rain on that lap", m[m.rainfall.fillna(0) == 0])
 
+    if pool_only:
+        # The racing laps before the two filters that look at the WHOLE race (the race-median
+        # cut and the stint-length rule): the in-race question (Q2) re-applies them using only
+        # the laps up to its decision point (inrace.causal_before).
+        m["lap_fc"] = m.lap_duration + C.FUEL_S_PER_LAP * m.lap_number
+        m = m.merge(races[["session_key", "year", "round", "circuit"]], on="session_key", how="left")
+        m["race_id"] = m.year.astype(str) + "-" + m["round"].astype(str).str.zfill(2) + " " + m.circuit
+        drv = raw["drivers"][["session_key", "driver_number", "name_acronym"]].drop_duplicates(
+            ["session_key", "driver_number"])
+        m = m.merge(drv, on=["session_key", "driver_number"], how="left").rename(columns={"name_acronym": "driver"})
+        return m[["race_id", "session_key", "driver", "driver_number", "stint_number", "lap_number", "compound",
+                  "tyre_age", "lap_duration", "lap_fc", "track_temperature"]].reset_index(drop=True)
+
     med = m.groupby("session_key").lap_duration.transform("median")
     m = step(f"within {C.SLOW_LAP_FACTOR:.0%} of race median", m[m.lap_duration < med * C.SLOW_LAP_FACTOR])
 
@@ -212,6 +225,12 @@ def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.
     res = raw["session_result"]
     distance = res[res.position == 1].groupby("session_key").number_of_laps.max().rename("race_laps")
     m = m.merge(distance, on="session_key", how="left")
+    # The distance a strategist knows the night before: the circuit's scheduled race distance
+    # (published by the FIA ahead of the season). Derived here as the circuit's usual winner lap
+    # count. It differs from race_laps only where a race was shortened; in the dry races that
+    # happened only after an aborted start (Monza 2023, Spielberg 2025), i.e. before lap 1, so
+    # race_laps is a fair IN-race input but scheduled_laps is the PRE-race one (Q1).
+    m["scheduled_laps"] = m.session_key.map(scheduled_distance(raw["sessions"], res))
     m["lap_frac"] = m.lap_number / m.race_laps
     m["circuit_type"] = np.where(m.circuit.isin(C.STREET_CIRCUITS), "street", "permanent")
     m = m.merge(raw["forecast"][["session_key", "forecast_air_temp"]], on="session_key", how="left")
@@ -224,7 +243,7 @@ def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.
     cols = [
         "race_id", "session_key", "year", "round", "race_date", "circuit", "driver_number",
         "team", "driver", "season", "circuit_type", "practice_driver_wear", "practice_team_wear",
-        "stint_number", "lap_number", "lap_frac", "race_laps", "compound",
+        "stint_number", "lap_number", "lap_frac", "race_laps", "scheduled_laps", "compound",
         "c_grade", "softest_grade", "grade_spread", "forecast_air_temp", "tyre_age",
         "tyre_age_at_start", "lap_duration", "lap_fc", "track_temperature", "air_temperature",
         C.TARGET,
@@ -236,6 +255,34 @@ def build_model_table(raw: dict[str, pd.DataFrame], verbose: bool = True) -> pd.
         for name, n in log:
             print(f"{name:<36s} {n:>8,d}")
     return out
+
+
+def scheduled_distance(sessions: pd.DataFrame, results: pd.DataFrame) -> pd.Series:
+    """Scheduled laps per race session: the most common winner lap count at its circuit."""
+    races = sessions[(sessions.session_type == "Race") & (sessions.session_name == "Race")]
+    win = results[results.position == 1].groupby("session_key").number_of_laps.max()
+    r = races[["session_key", "circuit_short_name"]].assign(win=races.session_key.map(win))
+    usual = r.groupby("circuit_short_name").win.agg(lambda x: x.mode().max())
+    return r.set_index("session_key").circuit_short_name.map(usual)
+
+
+def shortened_after_start(raw: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Races whose final distance differs from the scheduled one WITHOUT an aborted start logged
+    before the race began. For those the final distance was not known at the start, so race_laps
+    (and laps_left, lap_frac) would leak the future into in-race inputs."""
+    s = raw["sessions"]
+    races = s[(s.session_type == "Race") & (s.session_name == "Race")]
+    res = raw["session_result"]
+    win = res[res.position == 1].groupby("session_key").number_of_laps.max()
+    sched = scheduled_distance(s, res)
+    rc = raw["race_control"]
+    started = rc[rc.message.str.upper().str.contains("SESSION STARTED", na=False)].groupby("session_key").date.min()
+    aborted = rc[rc.message.str.upper().str.contains("ABORTED START", na=False)]
+    aborted = aborted[aborted.date < aborted.session_key.map(started)].session_key
+    out = races[["session_key", "year", "circuit_short_name"]].assign(
+        final=races.session_key.map(win), scheduled=races.session_key.map(sched))
+    out = out[out.final.notna() & (out.final != out.scheduled)]
+    return out.assign(aborted_start=out.session_key.isin(set(aborted)))
 
 
 def wear_rate(laps: pd.DataFrame) -> float:
