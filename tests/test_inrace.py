@@ -65,3 +65,28 @@ def test_gated_model_ignores_zero_or_negative_early_readings():
     X = pd.DataFrame({"compound": ["HARD"] * 3, "obs_slope": [-0.03, 0.0, 0.10], "obs_laps": [100, 100, 100]})
     p = ShrunkObservedGated(k=25).fit(X, pd.Series([0.04] * 3)).predict(X)
     assert p[0] == 0.04 and p[1] == 0.04 and p[2] > 0.04
+
+
+def test_observed_inputs_use_no_lap_after_the_decision_point():
+    """causal_before: the cleaning of the laps seen so far (race median, stint reference) must not
+    move when laps AFTER the decision lap change, e.g. a slow end of race or a stint cut short."""
+    import numpy as np
+    import pandas as pd
+
+    from f1tyres.inrace import causal_before
+
+    rng = np.random.default_rng(0)
+    rows = []
+    for d in range(1, 11):
+        for lap in range(2, 51):
+            rows.append({"race_id": "r", "driver": f"D{d}", "stint_number": 1, "lap_number": lap,
+                         "compound": "MEDIUM", "tyre_age": lap, "lap_duration": 90 + 0.05 * lap + rng.normal(0, 0.2),
+                         "track_temperature": 40.0})
+    pool = pd.DataFrame(rows)
+    pool["lap_fc"] = pool.lap_duration + 0.055 * pool.lap_number
+    later = pool.copy()
+    later.loc[later.lap_number > 20, "lap_duration"] += 8.0           # a very slow second half
+    later = later[~((later.driver == "D3") & (later.lap_number > 21))]  # D3's stint ends early
+    later["lap_fc"] = later.lap_duration + 0.055 * later.lap_number
+    pd.testing.assert_frame_equal(causal_before(pool, 20).reset_index(drop=True),
+                                  causal_before(later, 20).reset_index(drop=True))

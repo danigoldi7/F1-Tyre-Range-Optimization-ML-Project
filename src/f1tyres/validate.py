@@ -100,6 +100,14 @@ def check_table(df: pd.DataFrame, raw: dict[str, pd.DataFrame]) -> list[dict]:
     add("race_laps = laps completed by the winner",
         f"{(dist != win.reindex(dist.index)).sum()} mismatches",
         (dist == win.reindex(dist.index)).all())
+    from f1tyres.clean import shortened_after_start
+    sh = shortened_after_start(raw)
+    sh = sh[sh.session_key.isin(set(df.session_key))]          # dry races in the table
+    bad = sh[~sh.aborted_start]
+    add("race distance known at the start (shortened only by an aborted start, no leak in race_laps)",
+        ", ".join(f"{y} {c} {int(f)}/{int(n)}" for y, c, f, n in
+                  sh[["year", "circuit_short_name", "final", "scheduled"]].values) or "none shortened",
+        bad.empty)
     beyond = (df.lap_number > df.race_laps).sum()
     add("no lap beyond race distance", f"{beyond}", beyond == 0)
     r = (df.groupby("race_id").agg(circuit=("circuit", "first"), date=("race_date", "first"),

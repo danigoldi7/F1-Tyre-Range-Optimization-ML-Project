@@ -39,8 +39,10 @@ TARGET = "field_slope"
 MIN_STINTS = 3          # fewer stints can't separate the compound from one car
 HUBER_EPSILON = 1.35    # sklearn default: 95% efficiency on clean data, robust to wild laps
 
-ID_COLS = ["year", "round", "race_date", "circuit", "session_key"]
-NUMERIC = ["c_grade", "softest_grade", "grade_spread", "race_laps", "forecast_air_temp",
+ID_COLS = ["year", "round", "race_date", "circuit", "session_key", "race_laps"]   # race_laps: scoring only
+# scheduled_laps, not race_laps: Q1 predicts the night before, when only the scheduled distance
+# is known (race_laps is the distance after any aborted-start reduction).
+NUMERIC = ["c_grade", "softest_grade", "grade_spread", "scheduled_laps", "forecast_air_temp",
            "circuit_prev_track_temp", "circuit_prev_lap_time", "circuit_prev_wear",
            "circuit_compound_prev_wear", "practice_field_wear", "practice_field_teams",
            "practice_vs_ref"]

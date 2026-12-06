@@ -70,13 +70,36 @@ def observed_slope(laps: pd.DataFrame) -> tuple[float, int]:
     return float(np.clip(R.field_slope(seg), *SLOPE_CLIP)), n
 
 
-def rows_for_race(race: pd.DataFrame, pre: pd.DataFrame | None = None, fracs=FRACS) -> list[dict]:
-    """The in-race rows of one race: inputs from laps <= decision lap, target from laps after."""
+def causal_before(pool: pd.DataFrame, cut: int) -> pd.DataFrame:
+    """The race's laps up to the decision lap, cleaned with those laps ONLY.
+
+    The modelling table (clean.build_model_table) drops laps slower than 107% of the WHOLE race's
+    median and stints with fewer than 6 clean laps over the WHOLE stint, and measures each lap
+    against its stint's first clean laps. All three look past the decision lap. Here the median,
+    the reference and the loss use laps <= cut; the stint-length rule is the observation rule
+    (OBS_MIN_LAPS on the laps seen so far)."""
+    b = pool[pool.lap_number <= cut]
+    if b.empty:
+        return b.assign(**{C.TARGET: []})
+    b = b[b.lap_duration < b.lap_duration.median() * C.SLOW_LAP_FACTOR].sort_values(STINT_KEY + ["tyre_age"])
+    ref = b.groupby(STINT_KEY).lap_fc.transform(lambda x: x.iloc[: C.REF_LAPS].median())
+    b = b.assign(**{C.TARGET: b.lap_fc - ref})
+    return b[b[C.TARGET].abs() < C.MAX_ABS_LOSS]
+
+
+def rows_for_race(race: pd.DataFrame, pre: pd.DataFrame | None = None, fracs=FRACS,
+                  pool: pd.DataFrame | None = None) -> list[dict]:
+    """The in-race rows of one race: inputs from laps <= decision lap, target from laps after.
+    ``pool``: the race's racing laps before the whole-race filters (clean.build_model_table with
+    pool_only=True). Given, the inputs are cleaned with laps <= decision lap only (leak-free);
+    None, the original inputs from the fully cleaned table."""
     first = race.iloc[0]
     out = []
     for frac in fracs:
         cut = round(frac * first.race_laps)
         before, after = race[race.lap_number <= cut], race[race.lap_number > cut]
+        if pool is not None:
+            before = causal_before(pool, cut)
         temp = before.track_temperature.mean() if len(before) else np.nan
         for comp in sorted(race.compound.unique()):
             rest = _segments(after[after.compound == comp], REST_MIN_LAPS, REST_MIN_SPAN)
@@ -106,14 +129,29 @@ def practice_features(laps_all: pd.DataFrame) -> pd.DataFrame:
     return rc[["race_id", "compound", "practice_vs_ref", "practice_field_wear", "practice_field_teams"]]
 
 
-def build_table(laps: pd.DataFrame, years=(2023, 2024, 2025), pre: pd.DataFrame | None = None) -> pd.DataFrame:
+_POOL = None
+
+
+def racing_pool() -> pd.DataFrame:
+    """Racing laps before the whole-race filters (built once per session)."""
+    global _POOL
+    if _POOL is None:
+        from f1tyres.clean import build_model_table, load_raw
+        _POOL = build_model_table(load_raw(), verbose=False, pool_only=True)
+    return _POOL
+
+
+def build_table(laps: pd.DataFrame, years=(2023, 2024, 2025), pre: pd.DataFrame | None = None,
+                causal: bool = True) -> pd.DataFrame:
     """One row per race x compound x decision point, for races of ``years`` only.
-    2026 stays out unless asked for explicitly (the locked test)."""
+    2026 stays out unless asked for explicitly (the locked test).
+    ``causal=False`` rebuilds the original inputs (cleaned with whole-race filters)."""
     if pre is None:
         pre = practice_features(laps)
+    pools = dict(tuple(racing_pool().groupby("race_id"))) if causal else {}
     rows = []
-    for _, race in laps[laps.year.isin(years)].groupby("race_id", sort=False):
-        rows += rows_for_race(race, pre)
+    for rid, race in laps[laps.year.isin(years)].groupby("race_id", sort=False):
+        rows += rows_for_race(race, pre, pool=pools.get(rid) if causal else None)
     t = pd.DataFrame(rows)
     for col in PRE_RACE:
         if col not in t:
@@ -335,8 +373,8 @@ def replan_regret(wf: pd.DataFrame, models: list[str]) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
-def run(laps: pd.DataFrame, log_mlflow: bool = True) -> dict:
-    table = build_table(laps)
+def run(laps: pd.DataFrame, log_mlflow: bool = True, causal: bool = True) -> dict:
+    table = build_table(laps, causal=causal)
     parts = split(table)
     train, val = parts["train"], parts["val"]
     with warnings.catch_warnings():
@@ -357,15 +395,17 @@ def run(laps: pd.DataFrame, log_mlflow: bool = True) -> dict:
 FROZEN_K = 25           # shrunk_observed's k, chosen by CV inside 2023-24 (InRace_Strategy.ipynb)
 
 
-def test_models() -> dict:
-    return {"rule": R.CompoundMedian(), "shrunk_observed": ShrunkObserved(FROZEN_K),
-            "shrunk_observed_gated": ShrunkObservedGated(FROZEN_K)}
+def test_models(k: float = FROZEN_K) -> dict:
+    return {"rule": R.CompoundMedian(), "shrunk_observed": ShrunkObserved(k),
+            "shrunk_observed_gated": ShrunkObservedGated(k)}
 
 
-def open_test(laps: pd.DataFrame, n_boot: int = 5000) -> dict:
-    """Open 2026 once: walk-forward over every 2026 race, the frozen models vs the rule."""
-    table = build_table(laps, years=(2023, 2024, 2025, TEST_YEAR))
-    models = test_models()
+def open_test(laps: pd.DataFrame, n_boot: int = 5000, causal: bool = True, k: float = FROZEN_K) -> dict:
+    """Open 2026 once: walk-forward over every 2026 race, the frozen models vs the rule.
+    ``k``: shrunk_observed's k from CV inside 2023-24 (FROZEN_K was chosen on the original inputs;
+    pass the leak-free run's tuned k when ``causal``)."""
+    table = build_table(laps, years=(2023, 2024, 2025, TEST_YEAR), causal=causal)
+    models = test_models(k)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         wf = walk_forward(table, models, years=(TEST_YEAR,))

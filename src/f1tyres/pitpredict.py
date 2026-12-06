@@ -13,6 +13,7 @@ Project card: docs/pit_plan.md (committed before any result). Notebook: PitPredi
 from __future__ import annotations
 
 import warnings
+from contextlib import contextmanager
 from itertools import product
 
 import numpy as np
@@ -122,8 +123,130 @@ def race_rows(meta, laps: pd.DataFrame, stints: pd.DataFrame, neutral: set, pit_
     return pd.DataFrame(rows)
 
 
-def build_table(raw: dict, years=(2023, 2024, 2025)) -> pd.DataFrame:
-    """The car x lap table for races of ``years``. 2026 only when asked for (the locked test)."""
+# --- The leak-free table (Final_6Dec.ipynb) -------------------------------------------------
+#
+# race_rows() above builds the "end of lap L" snapshot from T.loc[L]: every car's OWN lap-L
+# crossing. A car behind crosses lap L after car d does, so d's rival inputs (gap_behind,
+# position, field_stopped_share, field_pits_last3, neighbour_pitted_recent) could see a rival's
+# stop or lap that happens AFTER d's prediction time. race_rows_causal() fixes the prediction
+# time to one clock instant, t* = the moment car d crosses the line at the end of lap L, and
+# reads every rival only as it stood at t*.
+
+def _crossings(laps: pd.DataFrame) -> pd.DataFrame:
+    """Lap-end (line-crossing) time of every car x lap, as a lap x driver table."""
+    laps = laps.copy()
+    laps["t0"] = pd.to_datetime(laps.date_start, utc=True, format="ISO8601")
+    laps = laps.sort_values(["driver_number", "lap_number"])
+    laps["t_end"] = laps.groupby("driver_number").t0.shift(-1)
+    laps["t_end"] = laps.t_end.fillna(laps.t0 + pd.to_timedelta(laps.lap_duration, unit="s"))
+    return laps.pivot_table(index="lap_number", columns="driver_number", values="t_end", aggfunc="first")
+
+
+class _Clock:
+    """Line crossings of one race as seconds (lap x car array), to read the field at any instant."""
+
+    def __init__(self, E: pd.DataFrame):
+        self.cars = np.asarray(E.columns)
+        self.laps = {lap: k for k, lap in enumerate(E.index)}
+        t0 = E.stack().min()
+        sec = E.apply(lambda c: (c - t0).dt.total_seconds())
+        self.v = sec.to_numpy(float)                       # NaN where a car has no crossing
+        self.col = {c: k for k, c in enumerate(self.cars)}
+        filled = np.where(np.isnan(self.v), np.inf, self.v)
+        self.filled = filled
+        self.end = np.nanmax(self.v, axis=0)               # the car's last crossing (retirement / flag)
+
+    def at(self, lap, car) -> float:
+        k = self.laps.get(lap)
+        return np.nan if k is None else self.v[k, self.col[car]]
+
+    def order(self, t: float) -> list:
+        """Cars running at clock time ``t``, as the timing screen shows them: more laps completed
+        first, then the earlier last crossing. A car that retired before ``t`` is not listed."""
+        seen = self.filled <= t
+        done = seen.sum(0)
+        last = np.where(seen, self.filled, -np.inf).max(0)
+        ok = (done > 0) & (self.end >= t)
+        idx = np.flatnonzero(ok)
+        idx = idx[np.lexsort((last[idx], -done[idx]))]
+        return list(self.cars[idx])
+
+
+def race_rows_causal(meta, laps: pd.DataFrame, stints: pd.DataFrame, neutral: set, pit_loss: float) -> pd.DataFrame:
+    """Every car x lap row of one race, with every input as known at ONE instant: t*, the moment
+    this car ends lap L. Own-car inputs are as in race_rows (they were already causal); rival
+    inputs use only rival laps and stops completed by t*. Target unchanged (stop on L+1..L+3)."""
+    E = _crossings(laps)
+    K = _Clock(E)
+    D = laps.pivot_table(index="lap_number", columns="driver_number", values="lap_duration", aggfunc="first")
+    stints = stints.dropna(subset=["lap_start", "lap_end"]).sort_values(["driver_number", "stint_number"])
+    last_stint = stints.groupby("driver_number").stint_number.transform("max")
+    pit_laps = {d: sorted(set(g.lap_end.astype(int))) for d, g in stints[stints.stint_number < last_stint].groupby("driver_number")}
+    # when each stop became visible: the end of the in-lap (the car is in the pit lane)
+    pit_times = {d: [x for x in (K.at(p, d) for p in ps if d in K.col) if not np.isnan(x)] for d, ps in pit_laps.items()}
+    cover = {}
+    for s in stints.itertuples():
+        for lap in range(int(s.lap_start), int(s.lap_end) + 1):
+            cover[(s.driver_number, lap)] = s
+    n_laps = int(meta.race_laps)
+    rows = []
+    for d in K.cars:
+        for L in range(2, n_laps - HORIZON):
+            t = K.at(L, d)
+            if np.isnan(t):
+                continue
+            s = cover.get((d, L))
+            if s is None or s.compound not in C.SLICKS:
+                continue
+            order = K.order(t)
+            if d not in order:
+                continue
+            i = order.index(d)
+            # gaps: the car ahead crossed lap L before t*; the car behind is measured at lap L-1,
+            # where both cars had crossed by t* (a car more than a lap behind: no gap)
+            a = order[i - 1] if i > 0 else None
+            b = order[i + 1] if i + 1 < len(order) else None
+            gap_ahead = t - K.at(L, a) if a is not None else np.nan
+            gap_behind = np.nan
+            if b is not None and K.at(L - 1, b) <= t:
+                gap_behind = K.at(L - 1, b) - K.at(L - 1, d)
+            # neighbours: the cars around d as the field stood at the end of d's lap L-2
+            t_prev = K.at(L - 2, d)
+            prev = K.order(t_prev) if not np.isnan(t_prev) else order
+            j = prev.index(d) if d in prev else None
+            neighbours = [] if j is None else [prev[k] for k in (j - 1, j + 1) if 0 <= k < len(prev)]
+            t_lm3 = K.at(L - 3, d)
+            lo3 = -np.inf if np.isnan(t_lm3) else t_lm3
+            lo2 = -np.inf if np.isnan(t_prev) else t_prev
+            stopped = [any(pt <= t for pt in pit_times.get(c, ())) for c in order]
+            recent = [any(lo3 < pt <= t for pt in pit_times.get(c, ())) for c in order]
+            first_lap = int(s.lap_start) + (1 if s.stint_number > 1 else 0)
+            rec = D.loc[max(first_lap, L - 4):L, d].dropna() if d in D else pd.Series(dtype=float)
+            stint_laps = D.loc[first_lap:L, d].dropna() if d in D else pd.Series(dtype=float)
+            past_stints = stints[(stints.driver_number == d) & (stints.lap_start <= L)]
+            rows.append({
+                "race_id": meta.race_id, "year": meta.year, "round": meta.round, "race_date": meta.race_date,
+                "circuit": meta.circuit, "circuit_type": meta.circuit_type, "race_laps": n_laps,
+                "driver_number": d, "lap": L, "compound": s.compound,
+                "tyre_age": s.tyre_age_at_start + L - s.lap_start + 1, "stint_lap": L - s.lap_start + 1,
+                "stops_so_far": sum(p <= L for p in pit_laps.get(d, ())),
+                "two_compounds_used": int(past_stints.compound.nunique() >= 2),
+                "laps_left": n_laps - L, "lap_frac": L / n_laps, "position": i + 1,
+                "gap_ahead": gap_ahead, "gap_behind": gap_behind,
+                "pace_trend": np.polyfit(np.arange(len(rec)), rec.to_numpy(), 1)[0] if len(rec) >= 3 else np.nan,
+                "last_lap_delta": (rec.iloc[-1] - stint_laps.median()) if len(stint_laps) >= 2 and len(rec) else np.nan,
+                "field_stopped_share": float(np.mean(stopped)), "field_pits_last3": float(np.mean(recent)),
+                "neighbour_pitted_recent": int(any(lo2 < pt <= t for n in neighbours for pt in pit_times.get(n, ()))),
+                "neutral_now": int(L in neutral), "neutral_prev": int(L - 1 in neutral), "pit_loss": pit_loss,
+                TARGET: int(any(L + 1 <= p <= L + HORIZON for p in pit_laps.get(d, ()))),
+            })
+    return pd.DataFrame(rows).sort_values(["lap", "position"]).reset_index(drop=True) if rows else pd.DataFrame()
+
+
+def build_table(raw: dict, years=(2023, 2024, 2025), causal: bool = True) -> pd.DataFrame:
+    """The car x lap table for races of ``years``. 2026 only when asked for (the locked test).
+    ``causal=False`` rebuilds the original (leaky) table, for the before/after comparison."""
+    rows_fn = race_rows_causal if causal else race_rows
     parts = []
     for meta in raw["races"][raw["races"].year.isin(years)].sort_values("race_date").itertuples():
         sk = meta.session_key
@@ -132,7 +255,7 @@ def build_table(raw: dict, years=(2023, 2024, 2025)) -> pd.DataFrame:
         stints = raw["stints"][raw["stints"].session_key == sk]
         if laps.empty or stints.empty:
             continue
-        parts.append(race_rows(meta, laps, stints, neutral, pit_loss_before(raw["pit_hist"], meta.circuit, meta.race_date)))
+        parts.append(rows_fn(meta, laps, stints, neutral, pit_loss_before(raw["pit_hist"], meta.circuit, meta.race_date)))
     return pd.concat(parts, ignore_index=True)
 
 
@@ -307,8 +430,30 @@ def bootstrap_gain(df: pd.DataFrame, a: str, b: str, n: int = 1000) -> dict:
             "races": len(races)}
 
 
-def run(raw: dict, log_mlflow: bool = True) -> dict:
-    table = build_table(raw)
+# The inputs that describe RIVALS: the ones the original table could read from the future.
+RIVAL_INPUTS = ("position", "gap_ahead", "gap_behind", "field_stopped_share", "field_pits_last3",
+                "neighbour_pitted_recent")
+
+
+@contextmanager
+def without(features):
+    """Leave ``features`` out of every model built inside the block (a sensitivity run)."""
+    global NUMERIC
+    keep = NUMERIC
+    NUMERIC = [c for c in NUMERIC if c not in set(features)]
+    try:
+        yield
+    finally:
+        NUMERIC = keep
+
+
+def run(raw: dict, log_mlflow: bool = True, causal: bool = True) -> dict:
+    """The Q3 ladder. ``causal=False``: the original (leaky) table, for the before/after comparison."""
+    return _run(raw, log_mlflow, causal)
+
+
+def _run(raw: dict, log_mlflow: bool, causal: bool) -> dict:
+    table = build_table(raw, causal=causal)
     parts = split(table)
     train, val = parts["train"], parts["val"]
     with warnings.catch_warnings():
@@ -329,11 +474,11 @@ def run(raw: dict, log_mlflow: bool = True) -> dict:
 
 # --- The 2026 test ------------------------------------------------------------------------
 
-def open_test(raw: dict, chosen: str, tuned: dict, thresholds: dict) -> dict:
+def open_test(raw: dict, chosen: str, tuned: dict, thresholds: dict, causal: bool = True) -> dict:
     """Open 2026 once: the chosen model and the baseline, fitted on 2023-2025, scored on 2026.
     ``thresholds``: each model's alert threshold, fixed on the training races (section 4)."""
-    fit_on = build_table(raw, years=(2023, 2024, 2025))
-    test = build_table(raw, years=(TEST_YEAR,))
+    fit_on = build_table(raw, years=(2023, 2024, 2025), causal=causal)
+    test = build_table(raw, years=(TEST_YEAR,), causal=causal)
     models = ladder(tuned)
     names = ["tyre_life_rule", chosen]
     pred = test[["race_id", "compound", "lap", "driver_number", TARGET]].copy()
