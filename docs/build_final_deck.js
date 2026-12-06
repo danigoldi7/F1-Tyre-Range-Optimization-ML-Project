@@ -1,3 +1,6 @@
+// NOTE (6.12): this script builds the ORIGINAL 10-slide deck (+79%, before the leakage fix).
+// docs/F1_Final_Presentation.pptx was updated by hand after the fix (11 slides, +81%).
+// Do not run this over it.
 const pptxgen = require("pptxgenjs");
 const React = require("react");
 const ReactDOMServer = require("react-dom/server");
