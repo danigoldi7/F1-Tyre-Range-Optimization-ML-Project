@@ -169,3 +169,6 @@ We used **Claude (Claude Code)** throughout, as a pair programmer and reviewer:
 The decisions were ours: the questions, the targets and units, the metrics, the success criteria and the
 pivots between questions. We ran every step, read every output, and checked each claim in the notebooks
 against the numbers it reports. We can explain every line.
+
+The record of how we used it: [`docs/ai_conversations.md`](docs/ai_conversations.md) summarises Daniel's seven Claude Code
+sessions (24.11 to 6.12), and [`docs/ai_prompts_log.md`](docs/ai_prompts_log.md) lists every prompt we typed, word for word.
